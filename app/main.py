@@ -32,6 +32,7 @@ async def lifespan(_app: FastAPI):
     settings.config_dir.mkdir(parents=True, exist_ok=True)
     settings.media_dir.mkdir(parents=True, exist_ok=True)
     db.connect(settings.config_dir)
+    db.apply_overlay(settings)
     db.log("info", "sideline started")
     if not db.q("SELECT id FROM follows"):
         db.execute(
@@ -62,8 +63,22 @@ def index():
     return FileResponse("static/index.html")
 
 
-@app.get("/api/settings")
-def get_cfg(_: str = Depends(require_user)):
+class SettingsIn(BaseModel):
+    xtream_base_url: str | None = None
+    xtream_username: str | None = None
+    xtream_password: str | None = None
+    xtream_stream_ext: str | None = None
+    tsdb_api_key: str | None = None
+    nba_pre_min: int | None = None
+    nba_post_min: int | None = None
+    nba_duration_min: int | None = None
+    ufc_pre_min: int | None = None
+    ufc_post_min: int | None = None
+    ufc_duration_min: int | None = None
+    tz: str | None = None
+
+
+def _public_settings() -> dict:
     return {
         "xtream_base_url": settings.xtream_base_url,
         "xtream_username": settings.xtream_username,
@@ -79,6 +94,31 @@ def get_cfg(_: str = Depends(require_user)):
         "tz": settings.tz,
         "media_dir": str(settings.media_dir),
     }
+
+
+@app.get("/api/settings")
+def get_cfg(_: str = Depends(require_user)):
+    return _public_settings()
+
+
+@app.put("/api/settings")
+def put_cfg(body: SettingsIn, _: str = Depends(require_user)):
+    data = body.model_dump(exclude_unset=True)
+    if data.get("xtream_password") == "":
+        data.pop("xtream_password")
+    if data.get("tsdb_api_key") == "":
+        data.pop("tsdb_api_key")
+    xtream_changed = any(k.startswith("xtream_") for k in data)
+    for k, v in data.items():
+        if v is None:
+            continue
+        db.kv_set(k, str(v))
+    db.apply_overlay(settings)
+    if xtream_changed:
+        db.execute("DELETE FROM categories_cache")
+        db.execute("DELETE FROM group_cache")
+    db.log("info", "settings saved")
+    return _public_settings()
 
 
 @app.get("/api/xtream/ping")
