@@ -46,8 +46,12 @@ async def refresh_calendar(settings: Settings) -> None:
                     f.get("team_name") or "Celtics",
                     f.get("team_id"),
                 )
+                src = "TheSportsDB v2" if ev and not str(ev[0]["id"]).startswith("espn-") else "ESPN/fallback"
+                if src.startswith("TheSportsDB"):
+                    db.execute("DELETE FROM jobs WHERE event_id LIKE 'espn-%'")
+                    db.execute("DELETE FROM events WHERE id LIKE 'espn-%'")
                 upsert_events(ev)
-                db.log("info", f"NBA calendar: {len(ev)} event(s) for {f.get('team_name')}")
+                db.log("info", f"NBA calendar: {len(ev)} event(s) for {f.get('team_name')} ({src})")
             elif f["sport"] == "ufc" and not seen_ufc:
                 seen_ufc = True
                 ev = tsdb.fetch_ufc(settings.tsdb_api_key, settings.ufc_duration_min)

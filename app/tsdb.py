@@ -52,12 +52,14 @@ def _v2_arrays(key: str, path: str) -> list[dict]:
         r = c.get(url, headers={"X-API-KEY": _key(key)})
         if r.status_code == 429:
             raise RuntimeError("TheSportsDB rate-limited — wait a minute and refresh")
-        if r.status_code in (401, 403, 400):
-            return []
+        if r.status_code in (400, 401, 403):
+            raise RuntimeError(r.text.strip()[:240] or f"TheSportsDB v2 {r.status_code}")
         r.raise_for_status()
         data = r.json()
     if not isinstance(data, dict):
         return []
+    if data.get("error"):
+        raise RuntimeError(str(data["error"])[:240])
     for v in data.values():
         if isinstance(v, list):
             return [x for x in v if isinstance(x, dict)]
@@ -135,48 +137,82 @@ def _collect(raw: list, sport: str, duration_s: int, team_name: str | None, team
             into[n["id"]] = n
 
 
-def fetch_nba(key: str, duration_min: int, team_name: str = "Celtics", team_id: str | None = None) -> list[dict]:
-    from app import espn
+def _v2_league_schedule(key: str, league_id: str) -> list[dict]:
+    year = datetime.now(timezone.utc).year
+    candidates = [f"{year}-{year + 1}", f"{year - 1}-{year}", str(year), str(year + 1)]
+    merged: list[dict] = []
+    hit = None
+    for season in candidates:
+        rows = _v2_arrays(key, f"schedule/league/{league_id}/{season}")
+        if not rows:
+            continue
+        merged.extend(rows)
+        hit = season
+        break
+    if hit:
+        if "-" in hit:
+            end = int(hit.split("-")[1])
+            nxt = f"{end}-{end + 1}"
+        else:
+            nxt = str(int(hit) + 1)
+        try:
+            merged.extend(_v2_arrays(key, f"schedule/league/{league_id}/{nxt}"))
+        except Exception:
+            pass
+    return merged
 
+
+def fetch_nba(key: str, duration_min: int, team_name: str = "Celtics", team_id: str | None = None) -> list[dict]:
     dur = duration_min * 60
     tid = team_id or (CELTICS_ID if "celtic" in (team_name or "").lower() else None)
     into: dict[str, dict] = {}
+    if not _is_test(key):
+        _collect(_v2_league_schedule(key, NBA_LEAGUE), "nba", dur, team_name, tid, into)
+        if into:
+            return sorted(into.values(), key=lambda e: e["start_utc"])
+    from app import espn
+
     try:
         for n in espn.fetch_nba(team_name, duration_min):
             into[n["id"]] = n
     except Exception:
         pass
-    if tid:
+    if not into:
         try:
-            _collect(_get(key, f"eventsnext.php?id={tid}").get("events") or [], "nba", dur, None, None, into)
+            _collect(_get(key, f"eventsnextleague.php?id={NBA_LEAGUE}").get("events") or [], "nba", dur, team_name, tid, into)
         except Exception:
             pass
-    try:
-        _collect(_get(key, f"eventsnextleague.php?id={NBA_LEAGUE}").get("events") or [], "nba", dur, team_name, tid, into)
-    except Exception:
-        pass
-    if not _is_test(key):
-        year = datetime.now(timezone.utc).year
-        for season in (f"{year}-{year + 1}", f"{year - 1}-{year}", str(year)):
-            _collect(_v2_arrays(key, f"schedule/league/{NBA_LEAGUE}/{season}"), "nba", dur, team_name, tid, into)
-        _collect(_v2_arrays(key, f"schedule/next/league/{NBA_LEAGUE}"), "nba", dur, team_name, tid, into)
     return sorted(into.values(), key=lambda e: e["start_utc"])
 
 
 def fetch_ufc(key: str, duration_min: int) -> list[dict]:
     dur = duration_min * 60
     into: dict[str, dict] = {}
-    _collect(_get(key, f"eventsnextleague.php?id={UFC_LEAGUE}").get("events") or [], "ufc", dur, None, None, into)
     if not _is_test(key):
-        year = datetime.now(timezone.utc).year
-        for season in (str(year), str(year + 1), str(year - 1)):
-            _collect(_v2_arrays(key, f"schedule/league/{UFC_LEAGUE}/{season}"), "ufc", dur, None, None, into)
+        _collect(_v2_league_schedule(key, UFC_LEAGUE), "ufc", dur, None, None, into)
+        if into:
+            return sorted(into.values(), key=lambda e: e["start_utc"])
+    try:
+        _collect(_get(key, f"eventsnextleague.php?id={UFC_LEAGUE}").get("events") or [], "ufc", dur, None, None, into)
+    except Exception:
+        pass
     return sorted(into.values(), key=lambda e: e["start_utc"])
 
 
 def lookup_status(key: str, event_id: str) -> str | None:
+    eid = str(event_id)
+    if eid.startswith("espn-"):
+        return None
+    if not _is_test(key):
+        try:
+            rows = _v2_arrays(key, f"lookup/event/{eid}")
+            if rows:
+                ev = rows[0]
+                return (ev.get("strStatus") or ev.get("strProgress") or "").strip() or None
+        except Exception:
+            pass
     try:
-        data = _get(key, f"lookupevent.php?id={event_id}")
+        data = _get(key, f"lookupevent.php?id={eid}")
     except Exception:
         return None
     evs = data.get("events") or []
@@ -191,6 +227,8 @@ def in_livescore(key: str, event_id: str, sport: str) -> bool:
         return False
     names = ("basketball",) if sport == "nba" else ("fighting", "mma", "combat")
     eid = str(event_id)
+    if eid.startswith("espn-"):
+        eid = eid[5:]
     for name in names:
         try:
             rows = _v2_arrays(key, f"livescore/{name}")
