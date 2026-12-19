@@ -215,14 +215,17 @@ async def _cffi_get(session, url: str, funnel_host: str, funnel_ip: str):
     from curl_cffi import CurlOpt
 
     host = urlparse(url).hostname or ""
-    kw: dict = {"allow_redirects": False, "stream": True}
-    if funnel_ip and host and host.lower() != (funnel_host or "").lower():
-        # sanc-* is NXDOMAIN; pin it to the panel IP (Host/SNI stay sanc-12).
-        kw["curl_options"] = {
-            CurlOpt.RESOLVE: [f"{host}:443:{funnel_ip}", f"{host}:80:{funnel_ip}"],
+    if funnel_ip and host:
+        # AsyncSession.request() has no curl_options=; it uses session.curl_options.
+        session.curl_options = {
+            CurlOpt.RESOLVE: [
+                f"{host}:443:{funnel_ip}",
+                f"{host}:80:{funnel_ip}",
+            ],
         }
-        db.log("info", f"cffi GET {redact(url)} via {funnel_ip}")
-    return await session.get(url, **kw)
+        if host.lower() != (funnel_host or "").lower():
+            db.log("info", f"cffi GET {redact(url)} via {funnel_ip}")
+    return await session.get(url, allow_redirects=False, stream=True)
 
 
 async def _cffi_loop(
@@ -250,7 +253,9 @@ async def _cffi_loop(
     session = None
     for name in ("chrome131", "chrome124", "chrome120", "chrome"):
         try:
-            session = AsyncSession(impersonate=name, verify=False, headers=_hop_headers())
+            session = AsyncSession(
+                impersonate=name, verify=False, headers=_hop_headers(), curl_options={},
+            )
             db.log("info", f"cffi impersonate {name}")
             break
         except Exception:
