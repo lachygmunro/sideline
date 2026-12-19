@@ -11,7 +11,10 @@ _stop: asyncio.Event | None = None
 
 
 def upsert_events(events: list[dict]) -> None:
+    now = int(time.time())
     for e in events:
+        if e["end_utc"] < now:
+            continue
         db.execute(
             """INSERT INTO events (id, sport, title, start_utc, end_utc, home, away, home_id, away_id, status)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)

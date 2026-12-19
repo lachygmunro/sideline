@@ -225,11 +225,17 @@ async def cal_refresh(_: str = Depends(require_user)):
 
 @app.get("/api/upcoming")
 def upcoming(_: str = Depends(require_user)):
+    import time
+
+    now = int(time.time())
     return db.q(
         """SELECT e.id, e.sport, e.title, e.start_utc, e.end_utc, e.home, e.away,
                   j.id AS job_id, j.status, j.channel_name, j.error, j.path
            FROM events e LEFT JOIN jobs j ON j.event_id = e.id
-           ORDER BY e.start_utc"""
+           WHERE e.end_utc >= ?
+             AND IFNULL(j.status, 'pending') NOT IN ('missed', 'done', 'failed')
+           ORDER BY e.start_utc""",
+        (now,),
     )
 
 
