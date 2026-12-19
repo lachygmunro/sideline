@@ -82,21 +82,22 @@ def _follows_for(sport: str) -> list[dict]:
 def _probe(settings: Settings, stream_id: int) -> bool:
     import httpx
 
-    url = xtream.stream_url(settings, stream_id)
-    origin = xtream.origin_host(settings)
-    url = capture.align_url(url, origin)
+    origin = xtream.origin_netloc(settings)
     try:
         with httpx.Client(timeout=8.0, headers={"User-Agent": xtream.UA}, verify=False, follow_redirects=False) as c:
-            cur = url
-            for _ in range(6):
-                r = c.get(cur)
-                if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("location"):
-                    cur = capture.align_url(str(r.headers["location"]), origin)
-                    if cur.startswith("http://") is False and url.startswith("https://"):
-                        pass
-                    continue
-                return r.status_code < 400 and len(r.content) > 32
-    except Exception:
+            for url in xtream.stream_url_candidates(settings, stream_id):
+                cur = capture.align_url(url, origin)
+                for _ in range(6):
+                    r = c.get(cur)
+                    if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("location"):
+                        cur = capture.align_url(str(r.headers["location"]), origin)
+                        continue
+                    if r.status_code < 400 and len(r.content) > 32:
+                        return True
+                    db.log("warn", f"probe {r.status_code} {capture.redact(cur)}")
+                    break
+    except Exception as e:
+        db.log("warn", f"probe {type(e).__name__}")
         return False
     return False
 

@@ -28,14 +28,30 @@ def _api(s: Settings, extra: str = "") -> str:
     return f"{_base(s)}/player_api.php?username={u}&password={p}{extra}"
 
 
-def stream_url(s: Settings, stream_id: int) -> str:
+def stream_url(s: Settings, stream_id: int, ext: str | None = None) -> str:
     u, p = quote(s.xtream_username), quote(s.xtream_password)
-    ext = (s.xtream_stream_ext or "ts").lstrip(".")
-    return f"{_base(s)}/live/{u}/{p}/{stream_id}.{ext}"
+    use = (ext if ext is not None else s.xtream_stream_ext or "ts").lstrip(".")
+    if use:
+        return f"{_base(s)}/live/{u}/{p}/{stream_id}.{use}"
+    return f"{_base(s)}/live/{u}/{p}/{stream_id}"
+
+
+def stream_url_candidates(s: Settings, stream_id: int) -> list[str]:
+    pref = (s.xtream_stream_ext or "ts").lstrip(".").lower()
+    seen: list[str] = []
+    for ext in (pref, "ts", "m3u8", ""):
+        url = stream_url(s, stream_id, ext)
+        if url not in seen:
+            seen.append(url)
+    return seen
 
 
 def origin_host(s: Settings) -> str:
     return urlparse(_base(s)).hostname or ""
+
+
+def origin_netloc(s: Settings) -> str:
+    return urlparse(_base(s)).netloc
 
 
 def _client() -> httpx.Client:
