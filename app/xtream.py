@@ -1,0 +1,101 @@
+from __future__ import annotations
+
+import time
+from urllib.parse import quote, urlparse
+
+import httpx
+
+from app import db
+from app.config import Settings
+
+UA = "VLC/3.0.18 LibVLC/3.0.18"
+CACHE_TTL = 6 * 3600
+
+
+def _base(s: Settings) -> str:
+    raw = (s.xtream_base_url or "").strip().rstrip("/")
+    if not raw:
+        raise RuntimeError("Xtream URL is not set")
+    if not raw.startswith("http"):
+        raw = "http://" + raw
+    return raw
+
+
+def _api(s: Settings, extra: str = "") -> str:
+    u, p = quote(s.xtream_username), quote(s.xtream_password)
+    return f"{_base(s)}/player_api.php?username={u}&password={p}{extra}"
+
+
+def stream_url(s: Settings, stream_id: int) -> str:
+    u, p = quote(s.xtream_username), quote(s.xtream_password)
+    ext = (s.xtream_stream_ext or "ts").lstrip(".")
+    return f"{_base(s)}/live/{u}/{p}/{stream_id}.{ext}"
+
+
+def origin_host(s: Settings) -> str:
+    return urlparse(_base(s)).hostname or ""
+
+
+def _client() -> httpx.Client:
+    return httpx.Client(
+        timeout=30.0,
+        headers={"User-Agent": UA},
+        follow_redirects=True,
+        verify=False,
+    )
+
+
+def auth(s: Settings) -> dict:
+    with _client() as c:
+        r = c.get(_api(s))
+        r.raise_for_status()
+        return r.json()
+
+
+def categories(s: Settings, force: bool = False) -> list[dict]:
+    now = int(time.time())
+    rows = db.q("SELECT json, fetched_utc FROM categories_cache WHERE id = 1")
+    if rows and not force and now - rows[0]["fetched_utc"] < CACHE_TTL:
+        return db.loads(rows[0]["json"], [])
+    with _client() as c:
+        r = c.get(_api(s, "&action=get_live_categories"))
+        r.raise_for_status()
+        data = r.json()
+    if not isinstance(data, list):
+        data = []
+    db.execute(
+        "INSERT INTO categories_cache (id, json, fetched_utc) VALUES (1, ?, ?) "
+        "ON CONFLICT(id) DO UPDATE SET json=excluded.json, fetched_utc=excluded.fetched_utc",
+        (__import__("json").dumps(data), now),
+    )
+    return data
+
+
+def streams_in_category(s: Settings, category_id: str, force: bool = False) -> list[dict]:
+    now = int(time.time())
+    rows = db.q("SELECT streams_json, fetched_utc FROM group_cache WHERE category_id = ?", (str(category_id),))
+    if rows and not force and now - rows[0]["fetched_utc"] < CACHE_TTL:
+        return db.loads(rows[0]["streams_json"], [])
+    with _client() as c:
+        r = c.get(_api(s, f"&action=get_live_streams&category_id={quote(str(category_id))}"))
+        r.raise_for_status()
+        data = r.json()
+    if not isinstance(data, list):
+        data = []
+    slim = [
+        {
+            "stream_id": int(x.get("stream_id") or 0),
+            "name": x.get("name") or "",
+            "epg_channel_id": x.get("epg_channel_id") or "",
+            "category_id": str(x.get("category_id") or category_id),
+        }
+        for x in data
+        if x.get("stream_id")
+    ]
+    name = next((c["category_name"] for c in categories(s) if str(c.get("category_id")) == str(category_id)), str(category_id))
+    db.execute(
+        "INSERT INTO group_cache (category_id, name, streams_json, fetched_utc) VALUES (?, ?, ?, ?) "
+        "ON CONFLICT(category_id) DO UPDATE SET name=excluded.name, streams_json=excluded.streams_json, fetched_utc=excluded.fetched_utc",
+        (str(category_id), name, __import__("json").dumps(slim), now),
+    )
+    return slim

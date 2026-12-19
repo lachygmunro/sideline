@@ -1,0 +1,32 @@
+from pathlib import Path
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    auth_user: str = "user"
+    auth_pass: str = "password"
+    config_dir: Path = Path("/config")
+    media_dir: Path = Path("/media")
+
+    xtream_base_url: str = ""
+    xtream_username: str = ""
+    xtream_password: str = ""
+    xtream_stream_ext: str = "ts"
+
+    tsdb_api_key: str = "3"
+
+    nba_pre_min: int = 10
+    nba_post_min: int = 20
+    nba_duration_min: int = 180
+    ufc_pre_min: int = 15
+    ufc_post_min: int = 30
+    ufc_duration_min: int = 360
+
+    tz: str = "UTC"
+
+
+def get_settings() -> Settings:
+    return Settings()

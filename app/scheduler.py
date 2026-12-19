@@ -1,0 +1,184 @@
+from __future__ import annotations
+
+import asyncio
+import time
+from pathlib import Path
+
+from app import capture, db, match, tsdb, xtream
+from app.config import Settings
+
+_stop: asyncio.Event | None = None
+
+
+def upsert_events(events: list[dict]) -> None:
+    for e in events:
+        db.execute(
+            """INSERT INTO events (id, sport, title, start_utc, end_utc, home, away, home_id, away_id, status)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(id) DO UPDATE SET
+                 title=excluded.title, start_utc=excluded.start_utc, end_utc=excluded.end_utc,
+                 home=excluded.home, away=excluded.away, status=excluded.status""",
+            (
+                e["id"], e["sport"], e["title"], e["start_utc"], e["end_utc"],
+                e.get("home"), e.get("away"), e.get("home_id"), e.get("away_id"), e.get("status"),
+            ),
+        )
+        existing = db.q("SELECT id, status FROM jobs WHERE event_id = ?", (e["id"],))
+        if not existing:
+            db.execute("INSERT INTO jobs (event_id, status) VALUES (?, 'pending')", (e["id"],))
+
+
+async def refresh_calendar(settings: Settings) -> None:
+    follows = db.q("SELECT * FROM follows")
+    if not follows:
+        follows = [{"sport": "nba", "team_name": "Celtics"}, {"sport": "ufc", "team_name": "UFC"}]
+    seen_nba = seen_ufc = False
+    for f in follows:
+        try:
+            if f["sport"] == "nba":
+                seen_nba = True
+                ev = tsdb.fetch_nba(settings.tsdb_api_key, settings.nba_duration_min, f.get("team_name") or "Celtics")
+                upsert_events(ev)
+                db.log("info", f"NBA calendar: {len(ev)} event(s) for {f.get('team_name')}")
+            elif f["sport"] == "ufc" and not seen_ufc:
+                seen_ufc = True
+                ev = tsdb.fetch_ufc(settings.tsdb_api_key, settings.ufc_duration_min)
+                upsert_events(ev)
+                db.log("info", f"UFC calendar: {len(ev)} event(s)")
+        except Exception as e:
+            db.log("error", f"calendar {f['sport']}: {e}")
+
+
+def _follows_for(sport: str) -> list[dict]:
+    rows = db.q("SELECT * FROM follows WHERE sport = ?", (sport,))
+    return rows
+
+
+def _probe(settings: Settings, stream_id: int) -> bool:
+    import httpx
+
+    url = xtream.stream_url(settings, stream_id)
+    origin = xtream.origin_host(settings)
+    url = capture.align_url(url, origin)
+    try:
+        with httpx.Client(timeout=8.0, headers={"User-Agent": xtream.UA}, verify=False, follow_redirects=False) as c:
+            cur = url
+            for _ in range(6):
+                r = c.get(cur)
+                if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("location"):
+                    cur = capture.align_url(str(r.headers["location"]), origin)
+                    if cur.startswith("http://") is False and url.startswith("https://"):
+                        pass
+                    continue
+                return r.status_code < 400 and len(r.content) > 32
+    except Exception:
+        return False
+    return False
+
+
+def pick_stream(settings: Settings, event: dict, follow: dict | None) -> tuple[int, str] | None:
+    preferred = db.loads(follow["preferred_json"], []) if follow else []
+    for p in preferred:
+        sid = int(p.get("stream_id") or 0)
+        if sid and _probe(settings, sid):
+            return sid, p.get("name") or str(sid)
+    groups = db.loads(follow["fallback_groups_json"], []) if follow else []
+    title = event["title"]
+    a, b = match.event_sides(title)
+    for gid in groups:
+        try:
+            streams = xtream.streams_in_category(settings, str(gid))
+        except Exception as e:
+            db.log("warn", f"group {gid}: {e}")
+            continue
+        ranked = []
+        for s in streams:
+            name = s.get("name") or ""
+            ok = match.ufc_match(name, title) if event["sport"] == "ufc" else match.shows_both_teams(name, a, b)
+            if ok:
+                ranked.append(s)
+        for s in ranked:
+            sid = int(s["stream_id"])
+            if _probe(settings, sid):
+                return sid, s.get("name") or str(sid)
+    return None
+
+
+def _dest(settings: Settings, event: dict) -> Path:
+    start = time.gmtime(event["start_utc"])
+    day = time.strftime("%Y-%m-%d", start)
+    season = str(start.tm_year)
+    sport = "NBA" if event["sport"] == "nba" else "UFC"
+    safe = "".join(c if c.isalnum() or c in " -_" else " " for c in event["title"]).strip()
+    folder = settings.media_dir / sport / f"Season {season}" / f"{day} {safe}"
+    return folder
+
+
+def _pad(settings: Settings, event: dict) -> tuple[int, int]:
+    if event["sport"] == "ufc":
+        return settings.ufc_pre_min * 60, settings.ufc_post_min * 60
+    return settings.nba_pre_min * 60, settings.nba_post_min * 60
+
+
+async def tick(settings: Settings) -> None:
+    now = int(time.time())
+    jobs = db.q(
+        """SELECT j.id, j.status, j.event_id, e.sport, e.title, e.start_utc, e.end_utc
+           FROM jobs j JOIN events e ON e.id = j.event_id
+           WHERE j.status IN ('pending', 'recording')"""
+    )
+    for j in jobs:
+        pre, post = _pad(settings, j)
+        start, end = j["start_utc"] - pre, j["end_utc"] + post
+        if j["status"] == "pending" and now > end:
+            db.execute("UPDATE jobs SET status=?, error=? WHERE id=?", ("missed", "window closed", j["id"]))
+            continue
+        if j["status"] == "pending" and start <= now <= end:
+            follows = _follows_for(j["sport"])
+            follow = follows[0] if follows else None
+            if j["sport"] == "nba":
+                for f in follows:
+                    name = (f.get("team_name") or "").lower()
+                    if name and name.split()[-1] in j["title"].lower():
+                        follow = f
+                        break
+            pick = pick_stream(settings, j, follow)
+            if not pick:
+                db.execute(
+                    "UPDATE jobs SET status=?, error=? WHERE id=?",
+                    ("failed", "no working stream", j["id"]),
+                )
+                db.log("error", f"no stream for {j['title']}")
+                continue
+            sid, name = pick
+            db.execute(
+                "UPDATE jobs SET status=?, stream_id=?, channel_name=? WHERE id=?",
+                ("queued", sid, name, j["id"]),
+            )
+            dest = _dest(settings, j)
+            url = xtream.stream_url(settings, sid)
+            dur = max(60, end - now)
+            asyncio.create_task(capture.run_job(settings, j["id"], url, dest, dur))
+
+
+async def loop(settings: Settings) -> None:
+    global _stop
+    _stop = asyncio.Event()
+    last_cal = 0
+    while not _stop.is_set():
+        try:
+            if time.time() - last_cal > 20 * 60:
+                await refresh_calendar(settings)
+                last_cal = time.time()
+            await tick(settings)
+        except Exception as e:
+            db.log("error", f"scheduler: {e}")
+        try:
+            await asyncio.wait_for(_stop.wait(), timeout=20)
+        except TimeoutError:
+            pass
+
+
+def stop() -> None:
+    if _stop:
+        _stop.set()
