@@ -93,20 +93,37 @@ async function render() {
   }
 }
 
+function dayLabel(ts) {
+  const d = new Date(ts * 1000);
+  const today = new Date();
+  const a = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+  const b = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  const days = Math.round((b - a) / 86400000);
+  const pretty = d.toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "short" });
+  if (days === 0) return "Today";
+  if (days === 1) return "Tomorrow";
+  return pretty;
+}
+
+function intent(r) {
+  if (r.status === "recording") return { cls: "busy", text: "Recording now" };
+  if (r.status === "queued") return { cls: "busy", text: "Starting…" };
+  if (r.channel_name) return { cls: "ok", text: `Will use ${r.channel_name}` };
+  return { cls: "busy", text: "Queued — pick channels on Follows" };
+}
+
 function drawUpcoming(rows) {
-  const empty = !rows.length
-    ? `<p class="empty muted">No games in the calendar yet. Click <b>Refresh calendar</b>.
-       If it stays empty, open <b>Logs</b> — TheSportsDB key <code>3</code> is dead; use <code>123</code> or your premium key in <code>.env</code>.</p>`
-    : `<table><thead><tr><th>When</th><th>Event</th><th>Status</th><th>Channel</th></tr></thead>
-    <tbody>${rows.map((r) => `<tr>
-      <td>${when(r.start_utc)}</td>
-      <td>${r.title}<div class="muted">${r.sport.toUpperCase()}</div></td>
-      <td>${badge(r.status)}</td>
-      <td>${r.channel_name || r.error || ""}</td>
-    </tr>`).join("")}</tbody></table>`;
+  const twoWeeks = Date.now() / 1000 + 14 * 86400;
+  const soon = rows.filter((r) => r.start_utc <= twoWeeks);
+  const later = rows.filter((r) => r.start_utc > twoWeeks);
+  const body = !rows.length
+    ? `<p class="empty muted">Nothing left to record for the teams you follow. Finished games are on <b>Recordings</b>.
+       The free TheSportsDB key only returns a few next events — a premium key in Settings fills the season.</p>`
+    : `${section("Next 2 weeks", soon)}${section("Later", later)}`;
   view.innerHTML = `<div class="row"><h2>Upcoming</h2>
-    <button class="primary" id="refresh">Refresh calendar</button></div>
-    <p id="calmsg" class="muted"></p>${empty}`;
+    <button class="primary" id="refresh">Refresh</button></div>
+    <p class="muted">Games Sideline will try to record, soonest first. Status is about recording, not the score.</p>
+    <p id="calmsg" class="muted"></p>${body}`;
   $("#refresh").onclick = async () => {
     $("#calmsg").textContent = "Refreshing…";
     try {
@@ -118,6 +135,27 @@ function drawUpcoming(rows) {
     }
     render();
   };
+}
+
+function section(title, rows) {
+  if (!rows.length) return "";
+  let last = "";
+  const parts = [`<h3>${title}</h3>`];
+  for (const r of rows) {
+    const day = dayLabel(r.start_utc);
+    if (day !== last) {
+      parts.push(`<div class="day">${esc(day)}</div>`);
+      last = day;
+    }
+    const st = intent(r);
+    const t = new Date(r.start_utc * 1000).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+    parts.push(`<div class="card event">
+      <div class="when">${esc(t)}</div>
+      <div><b>${esc(r.title)}</b><div class="muted">${esc(r.sport.toUpperCase())}</div></div>
+      <div>${badge(r.status === "pending" ? "queued" : r.status)} <span class="muted">${esc(st.text)}</span></div>
+    </div>`);
+  }
+  return parts.join("");
 }
 
 function drawRecs(rows) {

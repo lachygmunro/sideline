@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from datetime import datetime, timezone
 
 import httpx
@@ -19,9 +20,17 @@ def _key(raw: str | None) -> str:
     return k
 
 
+def _is_test(key: str) -> bool:
+    return _key(key) in ("123", "3")
+
+
+def _client() -> httpx.Client:
+    return httpx.Client(timeout=30.0, headers={"User-Agent": UA})
+
+
 def _get(key: str, path: str) -> dict:
     url = f"https://www.thesportsdb.com/api/v1/json/{_key(key)}/{path}"
-    with httpx.Client(timeout=30.0, headers={"User-Agent": UA}) as c:
+    with _client() as c:
         r = c.get(url)
         if r.status_code == 429:
             raise RuntimeError("TheSportsDB rate-limited — wait a minute and refresh")
@@ -29,9 +38,25 @@ def _get(key: str, path: str) -> dict:
             raise RuntimeError(r.text.strip()[:240] or f"TheSportsDB {r.status_code}")
         r.raise_for_status()
         data = r.json()
-        if not isinstance(data, dict):
-            return {}
-        return data
+        return data if isinstance(data, dict) else {}
+
+
+def _v2_arrays(key: str, path: str) -> list[dict]:
+    url = f"https://www.thesportsdb.com/api/v2/json/{path}"
+    with _client() as c:
+        r = c.get(url, headers={"X-API-KEY": _key(key)})
+        if r.status_code == 429:
+            raise RuntimeError("TheSportsDB rate-limited — wait a minute and refresh")
+        if r.status_code in (401, 403, 400):
+            return []
+        r.raise_for_status()
+        data = r.json()
+    if not isinstance(data, dict):
+        return []
+    for v in data.values():
+        if isinstance(v, list):
+            return [x for x in v if isinstance(x, dict)]
+    return []
 
 
 def _parse_start(ev: dict) -> int | None:
@@ -89,35 +114,43 @@ def _is_team(ev: dict, team_name: str, team_id: str | None) -> bool:
             return True
     needles = {w.lower() for w in (team_name or "").replace("-", " ").split() if len(w) > 2}
     needles |= set(CELTICS_HINTS)
-    blob = " ".join(
-        str(ev.get(k) or "") for k in ("strEvent", "strHomeTeam", "strAwayTeam")
-    ).lower()
+    blob = " ".join(str(ev.get(k) or "") for k in ("strEvent", "strHomeTeam", "strAwayTeam")).lower()
     return any(x in blob for x in needles)
+
+
+def _collect(raw: list, sport: str, duration_s: int, team_name: str | None, team_id: str | None, into: dict) -> None:
+    now = int(time.time())
+    for ev in raw or []:
+        if not isinstance(ev, dict):
+            continue
+        if team_name and not _is_team(ev, team_name, team_id):
+            continue
+        n = _norm(ev, sport, duration_s)
+        if n and n["end_utc"] >= now - 3600:
+            into[n["id"]] = n
 
 
 def fetch_nba(key: str, duration_min: int, team_name: str = "Celtics", team_id: str | None = None) -> list[dict]:
     dur = duration_min * 60
     tid = team_id or (CELTICS_ID if "celtic" in (team_name or "").lower() else None)
-    events: list[dict] = []
+    into: dict[str, dict] = {}
     if tid:
-        events = (_get(key, f"eventsnext.php?id={tid}").get("events") or [])
-    if not events:
-        events = (_get(key, f"eventsnextleague.php?id={NBA_LEAGUE}").get("events") or [])
-        events = [e for e in events if _is_team(e, team_name, tid)]
-    out = []
-    for ev in events:
-        n = _norm(ev, "nba", dur)
-        if n:
-            out.append(n)
-    return out
+        _collect(_get(key, f"eventsnext.php?id={tid}").get("events") or [], "nba", dur, None, None, into)
+    _collect(_get(key, f"eventsnextleague.php?id={NBA_LEAGUE}").get("events") or [], "nba", dur, team_name, tid, into)
+    if not _is_test(key):
+        year = datetime.now(timezone.utc).year
+        for season in (f"{year}-{year + 1}", f"{year - 1}-{year}", str(year)):
+            _collect(_v2_arrays(key, f"schedule/league/{NBA_LEAGUE}/{season}"), "nba", dur, team_name, tid, into)
+        _collect(_v2_arrays(key, f"schedule/next/league/{NBA_LEAGUE}"), "nba", dur, team_name, tid, into)
+    return sorted(into.values(), key=lambda e: e["start_utc"])
 
 
 def fetch_ufc(key: str, duration_min: int) -> list[dict]:
     dur = duration_min * 60
-    events = (_get(key, f"eventsnextleague.php?id={UFC_LEAGUE}").get("events") or [])
-    out = []
-    for ev in events:
-        n = _norm(ev, "ufc", dur)
-        if n:
-            out.append(n)
-    return out
+    into: dict[str, dict] = {}
+    _collect(_get(key, f"eventsnextleague.php?id={UFC_LEAGUE}").get("events") or [], "ufc", dur, None, None, into)
+    if not _is_test(key):
+        year = datetime.now(timezone.utc).year
+        for season in (str(year), str(year + 1), str(year - 1)):
+            _collect(_v2_arrays(key, f"schedule/league/{UFC_LEAGUE}/{season}"), "ufc", dur, None, None, into)
+    return sorted(into.values(), key=lambda e: e["start_utc"])
