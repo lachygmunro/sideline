@@ -60,6 +60,15 @@ async def refresh_calendar(settings: Settings) -> None:
                 seen_ufc = True
                 ev = tsdb.fetch_ufc(settings.tsdb_api_key, settings.ufc_duration_min)
                 upsert_events(ev)
+                keep = {e["id"] for e in ev}
+                for row in db.q("SELECT id FROM events WHERE sport = 'ufc'"):
+                    if row["id"] in keep:
+                        continue
+                    st = db.q("SELECT status FROM jobs WHERE event_id = ?", (row["id"],))
+                    if st and st[0]["status"] in ("recording", "queued", "done"):
+                        continue
+                    db.execute("DELETE FROM jobs WHERE event_id = ?", (row["id"],))
+                    db.execute("DELETE FROM events WHERE id = ?", (row["id"],))
                 db.log("info", f"UFC calendar: {len(ev)} event(s)")
         except Exception as e:
             db.log("error", f"calendar {f['sport']}: {e}")
