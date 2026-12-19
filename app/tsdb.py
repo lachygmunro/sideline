@@ -186,14 +186,26 @@ def fetch_nba(key: str, duration_min: int, team_name: str = "Celtics", team_id: 
 
 
 def fetch_ufc(key: str, duration_min: int) -> list[dict]:
+    from app import espn
+
     dur = duration_min * 60
     into: dict[str, dict] = {}
     if not _is_test(key):
-        _collect(_v2_league_schedule(key, UFC_LEAGUE), "ufc", dur, None, None, into)
-        if into:
-            return sorted(into.values(), key=lambda e: e["start_utc"])
+        try:
+            _collect(_v2_league_schedule(key, UFC_LEAGUE), "ufc", dur, None, None, into)
+        except Exception:
+            pass
     try:
         _collect(_get(key, f"eventsnextleague.php?id={UFC_LEAGUE}").get("events") or [], "ufc", dur, None, None, into)
+    except Exception:
+        pass
+    hours = {e["start_utc"] // 3600 for e in into.values()}
+    try:
+        for n in espn.fetch_ufc(duration_min):
+            if n["start_utc"] // 3600 in hours:
+                continue
+            into[n["id"]] = n
+            hours.add(n["start_utc"] // 3600)
     except Exception:
         pass
     return sorted(into.values(), key=lambda e: e["start_utc"])

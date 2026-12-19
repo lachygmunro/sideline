@@ -111,3 +111,54 @@ def fetch_nba(team_name: str, duration_min: int) -> list[dict]:
             }
         )
     return out
+
+
+def fetch_ufc(duration_min: int) -> list[dict]:
+    """Monthly ESPN UFC scoreboards — cards, not every fight on the poster."""
+    now = datetime.now(timezone.utc)
+    dur = duration_min * 60
+    now_ts = int(now.timestamp())
+    y, m = now.year, now.month
+    out: dict[str, dict] = {}
+    for _ in range(6):
+        dates = f"{y}{m:02d}"
+        try:
+            data = _http_json(f"https://site.api.espn.com/apis/site/v2/sports/mma/ufc/scoreboard?dates={dates}")
+        except Exception:
+            data = {}
+        for e in data.get("events") or []:
+            raw = (e.get("date") or "").replace("Z", "+00:00")
+            try:
+                start = int(datetime.fromisoformat(raw).timestamp())
+            except ValueError:
+                continue
+            if start + dur < now_ts - 3600:
+                continue
+            title = (e.get("name") or e.get("shortName") or "").replace(" vs. ", " vs ").strip()
+            eid = str(e.get("id") or "")
+            if not title or not eid:
+                continue
+            out[eid] = {
+                "id": f"espn-ufc-{eid}",
+                "sport": "ufc",
+                "title": title,
+                "start_utc": start,
+                "end_utc": start + dur,
+                "home": None,
+                "away": None,
+                "home_id": None,
+                "away_id": None,
+                "status": ((e.get("status") or {}).get("type") or {}).get("description") or "",
+            }
+        m += 1
+        if m > 12:
+            m, y = 1, y + 1
+    return sorted(out.values(), key=lambda e: e["start_utc"])
+
+
+def _http_json(url: str) -> dict:
+    with httpx.Client(timeout=30.0, headers={"User-Agent": UA}) as c:
+        r = c.get(url)
+        r.raise_for_status()
+        data = r.json()
+        return data if isinstance(data, dict) else {}

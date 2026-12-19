@@ -48,8 +48,10 @@ async def refresh_calendar(settings: Settings) -> None:
                 )
                 src = "TheSportsDB v2" if ev and not str(ev[0]["id"]).startswith("espn-") else "ESPN/fallback"
                 if src.startswith("TheSportsDB"):
-                    db.execute("DELETE FROM jobs WHERE event_id LIKE 'espn-%'")
-                    db.execute("DELETE FROM events WHERE id LIKE 'espn-%'")
+                    db.execute(
+                        "DELETE FROM jobs WHERE event_id IN (SELECT id FROM events WHERE sport='nba' AND id LIKE 'espn-%')"
+                    )
+                    db.execute("DELETE FROM events WHERE sport='nba' AND id LIKE 'espn-%'")
                 upsert_events(ev)
                 db.log("info", f"NBA calendar: {len(ev)} event(s) for {f.get('team_name')} ({src})")
             elif f["sport"] == "ufc" and not seen_ufc:
@@ -97,21 +99,33 @@ def pick_stream(settings: Settings, event: dict, follow: dict | None) -> tuple[i
     groups = db.loads(follow["fallback_groups_json"], []) if follow else []
     title = event["title"]
     a, b = match.event_sides(title)
+    start = int(event.get("start_utc") or 0)
     for gid in groups:
         try:
             streams = xtream.streams_in_category(settings, str(gid))
         except Exception as e:
             db.log("warn", f"group {gid}: {e}")
             continue
-        ranked = []
+        scored = []
+        epg_left = 30
         for s in streams:
             name = s.get("name") or ""
-            ok = match.ufc_match(name, title) if event["sport"] == "ufc" else match.shows_both_teams(name, a, b)
-            if ok:
-                ranked.append(s)
-        for s in ranked:
+            blob = name
+            sc = match.score_blob(blob, title, event["sport"], a, b)
+            if sc[0] == 0 and epg_left > 0:
+                epg_left -= 1
+                extra = xtream.epg_title_at(settings, int(s["stream_id"]), start)
+                if extra:
+                    blob = f"{name} {extra}"
+                    sc = match.score_blob(blob, title, event["sport"], a, b)
+            if sc[0] <= 0:
+                continue
+            scored.append((sc, s, blob))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        for _, s, blob in scored:
             sid = int(s["stream_id"])
             if _probe(settings, sid):
+                db.log("info", f"matched {title} → {s.get('name')} ({blob[:80]})")
                 return sid, s.get("name") or str(sid)
     return None
 

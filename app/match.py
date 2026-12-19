@@ -50,6 +50,45 @@ def shows_both_teams(prog: str | None, side_a: set[str], side_b: set[str]) -> bo
     return bool(unique_a & t) and bool(unique_b & t)
 
 
+def similarity(a: str | None, b: str | None) -> float:
+    ta, tb = tokens(a), tokens(b)
+    if not ta or not tb:
+        return 0.0
+    inter = len(ta & tb)
+    union = len(ta | tb)
+    return inter / union if union else 0.0
+
+
+def event_similarity(prog: str | None, event_title: str | None, side_a: set[str], side_b: set[str]) -> float:
+    plain = similarity(prog, event_title)
+    if side_a is side_b or side_a == side_b:
+        return plain
+    shared = side_a & side_b
+    if not shared:
+        return plain
+    ta, tb = tokens(prog) - shared, tokens(event_title) - shared
+    if not ta or not tb:
+        return plain
+    inter = len(ta & tb)
+    union = len(ta | tb)
+    stripped = inter / union if union else 0.0
+    return max(plain, stripped)
+
+
+def side_coverage(prog: str | None, side_a: set[str], side_b: set[str]) -> int:
+    t = tokens(prog)
+    sides = set(side_a) | set(side_b)
+    return sum(1 for tok in sides if tok in t)
+
+
+def score_blob(blob: str, event_title: str, sport: str, side_a: set[str], side_b: set[str]) -> tuple:
+    if sport == "ufc":
+        hit = 1 if ufc_match(blob, event_title) else 0
+        return (hit, similarity(blob, event_title))
+    both = 1 if shows_both_teams(blob, side_a, side_b) else 0
+    return (both, side_coverage(blob, side_a, side_b), event_similarity(blob, event_title, side_a, side_b))
+
+
 def ufc_match(prog: str | None, event_title: str) -> bool:
     """UFC cards: overlap on distinctive tokens (ufc + number, or two fighter surnames)."""
     ev = tokens(event_title)
