@@ -40,3 +40,12 @@ td, th { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line
 .list { max-height: 240px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
 .list div { padding: 6px 10px; cursor: pointer; }
 .list div:hover, .list div.sel { background: #243044; }
+.overlay {
+  position: fixed; inset: 0; background: rgba(8, 10, 16, 0.72);
+  display: flex; align-items: center; justify-content: center; padding: 24px;
+}
+.overlay[hidden] { display: none; }
+.login-card { width: min(360px, 100%); margin: 0; }
+.login-card h2 { margin: 0 0 8px; }
+.login-card button { margin-top: 12px; width: 100%; }
+.empty { padding: 24px 0; }

@@ -37,7 +37,12 @@ async def refresh_calendar(settings: Settings) -> None:
         try:
             if f["sport"] == "nba":
                 seen_nba = True
-                ev = tsdb.fetch_nba(settings.tsdb_api_key, settings.nba_duration_min, f.get("team_name") or "Celtics")
+                ev = tsdb.fetch_nba(
+                    settings.tsdb_api_key,
+                    settings.nba_duration_min,
+                    f.get("team_name") or "Celtics",
+                    f.get("team_id"),
+                )
                 upsert_events(ev)
                 db.log("info", f"NBA calendar: {len(ev)} event(s) for {f.get('team_name')}")
             elif f["sport"] == "ufc" and not seen_ufc:

@@ -19,6 +19,20 @@
     </nav>
   </header>
   <main id="view"></main>
+  <div id="login" class="overlay" hidden>
+    <form id="login-form" class="card login-card">
+      <h2>Sign in</h2>
+      <p class="muted">Same as <code>AUTH_USER</code> / <code>AUTH_PASS</code> in <code>.env</code>.</p>
+      <label class="field">Username
+        <input name="user" autocomplete="username" required />
+      </label>
+      <label class="field">Password
+        <input name="pass" type="password" autocomplete="current-password" required />
+      </label>
+      <p class="err" id="login-err"></p>
+      <button class="primary" type="submit">Continue</button>
+    </form>
+  </div>
   <script src="/static/app.js"></script>
 </body>
 </html>
