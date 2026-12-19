@@ -77,9 +77,57 @@ def _migrate(c: sqlite3.Connection) -> None:
             json TEXT NOT NULL,
             fetched_utc INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS kv (
+            k TEXT PRIMARY KEY,
+            v TEXT NOT NULL
+        );
         """
     )
     c.commit()
+
+
+KV_KEYS = (
+    "xtream_base_url",
+    "xtream_username",
+    "xtream_password",
+    "xtream_stream_ext",
+    "tsdb_api_key",
+    "nba_pre_min",
+    "nba_post_min",
+    "nba_duration_min",
+    "ufc_pre_min",
+    "ufc_post_min",
+    "ufc_duration_min",
+    "tz",
+)
+
+
+def kv_get(k: str) -> str | None:
+    rows = q("SELECT v FROM kv WHERE k = ?", (k,))
+    return rows[0]["v"] if rows else None
+
+
+def kv_set(k: str, v: str) -> None:
+    execute(
+        "INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+        (k, v),
+    )
+
+
+def apply_overlay(settings) -> None:
+    """SQLite values win over .env so the UI can change Xtream without a restart."""
+    for k in KV_KEYS:
+        v = kv_get(k)
+        if v is None or v == "":
+            continue
+        cur = getattr(settings, k, None)
+        if isinstance(cur, int):
+            try:
+                setattr(settings, k, int(v))
+            except ValueError:
+                continue
+        else:
+            setattr(settings, k, v)
 
 
 def log(level: str, msg: str) -> None:

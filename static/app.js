@@ -65,6 +65,12 @@ async function api(path, opt = {}) {
   throw new Error("Sign-in failed — check AUTH_USER / AUTH_PASS in .env");
 }
 
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[c]));
+}
+
 function when(ts) {
   if (!ts) return "";
   return new Date(ts * 1000).toLocaleString();
@@ -131,32 +137,92 @@ function drawLogs(rows) {
 
 function drawSettings(s) {
   view.innerHTML = `<h2>Settings</h2>
-    <p class="muted">Edit <code>.env</code> then restart the container. Values below are read-only.</p>
-    <div class="card">
-      <p><b>Xtream</b> ${s.xtream_base_url || "(not set)"} · user ${s.xtream_username || "—"}
-        · password ${s.has_password ? "set" : "missing"} · ext .${s.xtream_stream_ext}</p>
-      <p><b>TheSportsDB</b> ${s.tsdb_api_key_set ? "API key set" : "missing TSDB_API_KEY"}</p>
-      <p><b>NBA pad</b> ${s.nba_pre_min}/${s.nba_post_min} min · duration ${s.nba_duration_min} min</p>
-      <p><b>UFC pad</b> ${s.ufc_pre_min}/${s.ufc_post_min} min · duration ${s.ufc_duration_min} min (prelims + main)</p>
-      <p><b>TZ</b> ${s.tz} · <b>media</b> ${s.media_dir}</p>
-      <p id="ping"></p>
-      <button class="primary" id="pingBtn">Ping Xtream</button>
-    </div>`;
+    <form id="sform" class="card">
+      <h3>Xtream</h3>
+      <div class="row">
+        <label class="field">Panel URL
+          <input name="xtream_base_url" value="${esc(s.xtream_base_url)}" placeholder="http://host:port" />
+        </label>
+        <label class="field">Username
+          <input name="xtream_username" value="${esc(s.xtream_username)}" autocomplete="off" />
+        </label>
+        <label class="field">Password
+          <input name="xtream_password" type="password" placeholder="${s.has_password ? "unchanged" : "required"}" autocomplete="new-password" />
+        </label>
+        <label class="field">Stream ext
+          <input name="xtream_stream_ext" value="${esc(s.xtream_stream_ext || "ts")}" />
+        </label>
+      </div>
+      <h3>TheSportsDB</h3>
+      <label class="field">API key
+        <input name="tsdb_api_key" placeholder="${s.tsdb_api_key_set ? "unchanged" : "123"}" />
+      </label>
+      <h3>Pads (minutes)</h3>
+      <div class="row">
+        <label class="field">NBA pre <input type="number" name="nba_pre_min" value="${s.nba_pre_min}" /></label>
+        <label class="field">NBA post <input type="number" name="nba_post_min" value="${s.nba_post_min}" /></label>
+        <label class="field">NBA length <input type="number" name="nba_duration_min" value="${s.nba_duration_min}" /></label>
+      </div>
+      <div class="row">
+        <label class="field">UFC pre <input type="number" name="ufc_pre_min" value="${s.ufc_pre_min}" /></label>
+        <label class="field">UFC post <input type="number" name="ufc_post_min" value="${s.ufc_post_min}" /></label>
+        <label class="field">UFC length <input type="number" name="ufc_duration_min" value="${s.ufc_duration_min}" /></label>
+      </div>
+      <label class="field">Timezone
+        <input name="tz" value="${esc(s.tz)}" />
+      </label>
+      <p class="muted">Media path ${esc(s.media_dir)} (Docker volume). Web login stays in <code>.env</code>.</p>
+      <p id="smsg"></p>
+      <div class="row">
+        <button class="primary" type="submit">Save</button>
+        <button type="button" id="pingBtn">Ping Xtream</button>
+      </div>
+    </form>`;
+  $("#sform").onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const body = {};
+    for (const [k, v] of fd.entries()) {
+      if (v === "" && (k === "xtream_password" || k === "tsdb_api_key")) continue;
+      body[k] = k.endsWith("_min") ? Number(v) : v;
+    }
+    try {
+      await api("/api/settings", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      cats = [];
+      $("#smsg").innerHTML = `<span class="ok">Saved</span>`;
+    } catch (err) {
+      $("#smsg").innerHTML = `<span class="err">${err.message}</span>`;
+    }
+  };
   $("#pingBtn").onclick = async () => {
     try {
       const r = await api("/api/xtream/ping");
-      $("#ping").innerHTML = `<span class="ok">ok · ${r.status || ""} exp ${r.exp || ""}</span>`;
-    } catch (e) {
-      $("#ping").innerHTML = `<span class="err">${e.message}</span>`;
+      $("#smsg").innerHTML = `<span class="ok">Xtream ok · ${r.status || ""} exp ${r.exp || ""}</span>`;
+    } catch (err) {
+      $("#smsg").innerHTML = `<span class="err">${err.message}</span>`;
     }
   };
+}
+
+function catName(id) {
+  return (cats.find((c) => String(c.id) === String(id)) || {}).name || id;
+}
+
+function groupOpts(sport) {
+  const n = sport === "ufc" ? /ufc|mma|ppv/i : /nba|basket/i;
+  const hit = cats.filter((c) => n.test(c.name));
+  const list = hit.length ? hit : cats;
+  return list.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join("");
 }
 
 async function drawFollows(follows) {
   if (!cats.length) {
     try { cats = await api("/api/xtream/categories"); } catch { cats = []; }
   }
-  view.innerHTML = `<h2>Follows</h2>
+  const catWarn = cats.length
+    ? ""
+    : `<p class="err">No Xtream groups yet — save the panel URL in Settings, ping it, then come back.</p>`;
+  view.innerHTML = `<h2>Follows</h2>${catWarn}
     ${follows.map((f) => followCard(f)).join("")}
     <div class="card">
       <h3>Add follow</h3>
@@ -182,27 +248,42 @@ async function drawFollows(follows) {
 }
 
 function followCard(f) {
-  const pref = (f.preferred || []).map((p) => `${p.name || p.stream_id}`).join(", ") || "(none)";
-  const groups = (f.fallback_groups || []).join(", ") || "(none)";
-  const opts = cats.map((c) => `<option value="${c.id}">${c.name}</option>`).join("");
+  const pref = f.preferred || [];
+  const groups = f.fallback_groups || [];
+  const opts = groupOpts(f.sport);
+  const prefHtml = pref.length
+    ? pref.map((p, i) => `<span class="chip">
+        ${i + 1}. ${esc(p.name || p.stream_id)}
+        <button type="button" data-up="${i}" ${i === 0 ? "disabled" : ""}>↑</button>
+        <button type="button" data-down="${i}" ${i === pref.length - 1 ? "disabled" : ""}>↓</button>
+        <button type="button" data-rm="${i}">×</button>
+      </span>`).join("")
+    : `<span class="muted">None yet — load a group below and click a channel. Tried first at record time.</span>`;
+  const gHtml = groups.length
+    ? groups.map((gid) => `<span class="chip">${esc(catName(gid))}
+        <button type="button" data-rmg="${esc(gid)}">×</button></span>`).join("")
+    : `<span class="muted">If preferred channels are dead, Sideline scans these groups for both teams / UFC tokens.</span>`;
   return `<div class="card" data-id="${f.id}">
-    <div class="row"><b>${f.team_name}</b> <span class="tag">${f.sport}</span>
-      <button data-del="${f.id}">Remove</button></div>
-    <p class="muted">Preferred: ${pref}</p>
-    <p class="muted">Fallback groups: ${groups}</p>
+    <div class="row"><b>${esc(f.team_name)}</b> <span class="tag">${esc(f.sport)}</span>
+      <button data-del="${f.id}">Remove follow</button></div>
+    <h3>Preferred channels</h3>
+    <div class="chips">${prefHtml}</div>
     <div class="row">
-      <label class="field">Fallback group
-        <select class="gadd">${opts}</select>
-      </label>
-      <button class="addg">Add group</button>
-    </div>
-    <div class="row">
-      <label class="field">Load streams from group
+      <label class="field">Group
         <select class="gload">${opts}</select>
       </label>
-      <button class="load">Load</button>
+      <button class="load">List channels</button>
     </div>
+    <input class="sfilter" placeholder="Filter channels…" />
     <div class="list streams"></div>
+    <h3>Fallback groups</h3>
+    <div class="chips">${gHtml}</div>
+    <div class="row">
+      <label class="field">Add fallback group
+        <select class="gadd">${opts}</select>
+      </label>
+      <button class="addg">Add</button>
+    </div>
   </div>`;
 }
 
@@ -212,24 +293,65 @@ function wireFollow(f) {
     await api(`/api/follows/${f.id}`, { method: "DELETE" });
     render();
   };
+  card.querySelectorAll("[data-rm]").forEach((b) => {
+    b.onclick = () => {
+      const preferred = [...(f.preferred || [])];
+      preferred.splice(Number(b.dataset.rm), 1);
+      saveFollow(f, preferred, f.fallback_groups || []);
+    };
+  });
+  card.querySelectorAll("[data-up]").forEach((b) => {
+    b.onclick = () => {
+      const i = Number(b.dataset.up);
+      const preferred = [...(f.preferred || [])];
+      [preferred[i - 1], preferred[i]] = [preferred[i], preferred[i - 1]];
+      saveFollow(f, preferred, f.fallback_groups || []);
+    };
+  });
+  card.querySelectorAll("[data-down]").forEach((b) => {
+    b.onclick = () => {
+      const i = Number(b.dataset.down);
+      const preferred = [...(f.preferred || [])];
+      [preferred[i], preferred[i + 1]] = [preferred[i + 1], preferred[i]];
+      saveFollow(f, preferred, f.fallback_groups || []);
+    };
+  });
+  card.querySelectorAll("[data-rmg]").forEach((b) => {
+    b.onclick = () => {
+      const next = (f.fallback_groups || []).filter((g) => String(g) !== String(b.dataset.rmg));
+      saveFollow(f, f.preferred || [], next);
+    };
+  });
   $(".addg", card).onclick = async () => {
     const gid = $(".gadd", card).value;
-    const next = [...new Set([...(f.fallback_groups || []), gid])];
-    await saveFollow(f, f.preferred, next);
+    if (!gid) return;
+    const next = [...new Set([...(f.fallback_groups || []).map(String), String(gid)])];
+    await saveFollow(f, f.preferred || [], next);
   };
   $(".load", card).onclick = async () => {
     const gid = $(".gload", card).value;
+    if (!gid) return;
     const streams = await api(`/api/xtream/categories/${gid}/streams`);
     const box = $(".streams", card);
-    box.innerHTML = streams.map((s) =>
-      `<div data-sid="${s.stream_id}">${s.name} <span class="muted">${s.stream_id}</span></div>`
-    ).join("");
-    box.querySelectorAll("div").forEach((el) => {
-      el.onclick = async () => {
-        const preferred = [...(f.preferred || []), { stream_id: Number(el.dataset.sid), name: el.textContent.trim() }];
-        await saveFollow(f, preferred, f.fallback_groups || []);
-      };
-    });
+    const filter = $(".sfilter", card);
+    const paint = () => {
+      const q = (filter.value || "").toLowerCase();
+      box.innerHTML = streams
+        .filter((s) => !q || (s.name || "").toLowerCase().includes(q))
+        .map((s) => `<div data-sid="${s.stream_id}" data-name="${esc(s.name)}">${esc(s.name)} <span class="muted">${s.stream_id}</span></div>`)
+        .join("") || `<div class="muted">No channels match.</div>`;
+      box.querySelectorAll("[data-sid]").forEach((el) => {
+        el.onclick = async () => {
+          const sid = Number(el.dataset.sid);
+          const preferred = [...(f.preferred || [])];
+          if (preferred.some((p) => Number(p.stream_id) === sid)) return;
+          preferred.push({ stream_id: sid, name: el.dataset.name });
+          await saveFollow(f, preferred, f.fallback_groups || []);
+        };
+      });
+    };
+    filter.oninput = paint;
+    paint();
   };
 }
 
