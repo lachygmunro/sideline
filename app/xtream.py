@@ -30,16 +30,26 @@ def _api(s: Settings, extra: str = "") -> str:
 
 def stream_url(s: Settings, stream_id: int, ext: str | None = None) -> str:
     u, p = quote(s.xtream_username), quote(s.xtream_password)
-    use = (ext if ext is not None else s.xtream_stream_ext or "ts").lstrip(".")
+    if ext is None:
+        ext = s.xtream_stream_ext or ""
+    use = ext.lstrip(".").lower()
+    if use in ("auto", "default"):
+        use = ""
     if use:
         return f"{_base(s)}/live/{u}/{p}/{stream_id}.{use}"
     return f"{_base(s)}/live/{u}/{p}/{stream_id}"
 
 
 def stream_url_candidates(s: Settings, stream_id: int) -> list[str]:
-    pref = (s.xtream_stream_ext or "ts").lstrip(".").lower()
+    pref = (s.xtream_stream_ext or "").lstrip(".").lower()
+    if pref in ("auto", "default"):
+        pref = ""
+    order = [pref] if pref else []
+    for ext in ("ts", "m3u8", ""):
+        if ext not in order:
+            order.append(ext)
     seen: list[str] = []
-    for ext in (pref, "ts", "m3u8", ""):
+    for ext in order:
         url = stream_url(s, stream_id, ext)
         if url not in seen:
             seen.append(url)

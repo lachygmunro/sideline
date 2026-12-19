@@ -325,8 +325,8 @@ function drawSettings(s) {
         <label class="field">Password
           <input name="xtream_password" type="password" placeholder="${s.has_password ? "unchanged" : "required"}" autocomplete="new-password" />
         </label>
-        <label class="field">Stream ext
-          <input name="xtream_stream_ext" value="${esc(s.xtream_stream_ext || "ts")}" />
+        <label class="field">Stream ext (blank = auto)
+          <input name="xtream_stream_ext" value="${esc(s.xtream_stream_ext || "")}" placeholder="auto — tries ts, then m3u8" />
         </label>
       </div>
       <h3>TheSportsDB</h3>
@@ -382,7 +382,10 @@ function drawSettings(s) {
   $("#pingBtn").onclick = async () => {
     try {
       const r = await api("/api/xtream/ping");
-      $("#smsg").innerHTML = `<span class="ok">Xtream ok · ${r.status || ""} exp ${r.exp || ""}</span>`;
+      const fmt = Array.isArray(r.allowed_output_formats) && r.allowed_output_formats.length
+        ? r.allowed_output_formats.join(", ")
+        : "none listed (auto: ts then m3u8)";
+      $("#smsg").innerHTML = `<span class="ok">Xtream ok · ${esc(r.status || "")} exp ${esc(r.exp || "")} · formats ${esc(fmt)}</span>`;
     } catch (err) {
       $("#smsg").innerHTML = `<span class="err">${err.message}</span>`;
     }
