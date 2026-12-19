@@ -135,7 +135,7 @@ function drawUpcoming(rows) {
       try {
         const r = await api(`/api/upcoming/${encodeURIComponent(card.dataset.eid)}/match`);
         if (!r.candidates.length) {
-          out.textContent = "No name matches in fallback groups. Preferred channels still try first at record time.";
+          out.textContent = "No named match yet. If the UFC PPV channel is only created a few days out, add it as preferred when it appears — or wait; fallback will pick it up once the title contains UFC / both fighters.";
           return;
         }
         out.innerHTML = r.candidates.map((c) =>

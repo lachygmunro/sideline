@@ -11,9 +11,14 @@ class MatchTests(unittest.TestCase):
         self.assertFalse(shows_both_teams("Pistons TV", a, b))
 
     def test_ufc_number_and_names(self):
+        title = "UFC Fight Night: Rodriguez vs Garcia"
         self.assertTrue(ufc_match("UFC 336 PPV", "UFC 336: Van vs Kape"))
         self.assertTrue(ufc_match("Van vs Kape", "UFC Fight Night Van vs Kape"))
+        self.assertTrue(ufc_match("UFC Rodriguez vs Garcia", title))
         self.assertFalse(ufc_match("UFC Fight Night", "UFC 336: Van vs Kape"))
+        self.assertFalse(ufc_match("EVENT 04: ONE Fight Night 50 Bravo vs Kouyate", title))
+        self.assertFalse(ufc_match("Pie Per View 1: Fury vs Joshua", title))
+        self.assertFalse(ufc_match("EVENT 02: DeMoor vs Arlovski", title))
 
     def test_ufc_fingerprint_merges_accent_and_number(self):
         a = ufc_fingerprint("UFC Fight Night 296 Rodríguez vs Garcia")
