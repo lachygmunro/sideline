@@ -261,12 +261,47 @@ def preview_match(eid: str, epg: bool = False, _: str = Depends(require_user)):
     }
 
 
+class RecordNowIn(BaseModel):
+    title: str = "Buffalo Bills at Green Bay Packers"
+    duration_min: int = 5
+    sport: str = "nfl"
+    stream_id: int | None = None
+    category_id: str | None = None
+    group_name: str = "Sports | NFL"
+    channel_name: str = "NFL Network"
+
+
+@app.post("/api/record-now")
+async def record_now(body: RecordNowIn, _: str = Depends(require_user)):
+    from pathlib import Path
+
+    from app import capture
+
+    try:
+        out = scheduler.start_now(
+            settings,
+            title=body.title,
+            duration_min=body.duration_min,
+            sport=body.sport,
+            stream_id=body.stream_id,
+            category_id=body.category_id,
+            group_name=body.group_name,
+            channel_name=body.channel_name,
+        )
+    except RuntimeError as e:
+        raise HTTPException(409 if "slot" in str(e).lower() else 400, str(e)) from e
+    asyncio.create_task(
+        capture.run_job(settings, out["job_id"], out["url"], Path(out["dest"]), out["duration_s"])
+    )
+    return {k: v for k, v in out.items() if k not in ("url",)}
+
+
 @app.get("/api/recordings")
 def recordings(_: str = Depends(require_user)):
     return db.q(
         """SELECT j.*, e.title, e.sport, e.start_utc
            FROM jobs j JOIN events e ON e.id = j.event_id
-           WHERE j.status IN ('done', 'failed', 'missed', 'recording')
+           WHERE j.status IN ('done', 'failed', 'missed', 'recording', 'queued')
            ORDER BY j.id DESC LIMIT 100"""
     )
 

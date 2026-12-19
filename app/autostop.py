@@ -60,6 +60,8 @@ def tick(settings: Settings) -> None:
         scheduled = int(j["scheduled_end_utc"] or rec_end)
         if rec_end <= 0:
             continue
+        if str(j["event_id"]).startswith("test-"):
+            continue
         if now < rec_end - DECIDE_AHEAD_S and jid not in _first_terminal:
             continue
         if now - _last_poll.get(jid, 0) < POLL_S:

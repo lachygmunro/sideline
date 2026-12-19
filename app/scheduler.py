@@ -185,10 +185,119 @@ def _dest(settings: Settings, event: dict) -> Path:
     start = datetime.fromtimestamp(event["start_utc"], tz=timezone.utc).astimezone(tz)
     day = start.strftime("%Y-%m-%d")
     season = str(start.year)
-    sport = "NBA" if event["sport"] == "nba" else "UFC"
+    sport = {"nba": "NBA", "ufc": "UFC", "nfl": "NFL"}.get(event["sport"], (event["sport"] or "Test").upper())
     safe = "".join(c if c.isalnum() or c in " -_" else " " for c in event["title"]).strip()
     folder = settings.media_dir / sport / f"Season {season}" / f"{day} {safe}"
     return folder
+
+
+def _norm(s: str) -> str:
+    return " ".join((s or "").lower().replace("|", " ").split())
+
+
+def resolve_channel(
+    settings: Settings,
+    stream_id: int | None = None,
+    category_id: str | None = None,
+    group_name: str | None = None,
+    channel_name: str | None = None,
+) -> tuple[int, str]:
+    if stream_id:
+        return int(stream_id), (channel_name or str(stream_id)).strip()
+    cats = xtream.categories(settings)
+    cid = str(category_id or "")
+    ghint = _norm(group_name or "")
+    if not cid:
+        ranked = []
+        for c in cats:
+            name = c.get("category_name") or ""
+            n = _norm(name)
+            score = 0
+            if ghint and n == ghint:
+                score = 100
+            elif ghint and ghint in n:
+                score = 80
+            elif "nfl" in n and "sport" in n:
+                score = 50
+            elif "nfl" in n:
+                score = 30
+            if score:
+                ranked.append((score, -len(n), str(c.get("category_id")), name))
+        ranked.sort(reverse=True)
+        if not ranked:
+            raise RuntimeError("no matching Xtream group — pick Sports | NFL")
+        cid = ranked[0][2]
+        db.log("info", f"test record group {ranked[0][3]} ({cid})")
+    streams = xtream.streams_in_category(settings, cid, force=True)
+    chint = _norm(channel_name or "nfl network")
+    hits = []
+    for s in streams:
+        name = s.get("name") or ""
+        n = _norm(name)
+        sid = int(s.get("stream_id") or 0)
+        if not sid:
+            continue
+        score = 0
+        if n == chint:
+            score = 100
+        elif n.startswith(chint):
+            score = 80
+        elif chint in n:
+            score = 60
+        if score:
+            hits.append((score, -len(n), sid, name))
+    hits.sort(reverse=True)
+    if not hits:
+        raise RuntimeError(f"no channel matching {channel_name or 'NFL Network'} in that group")
+    sid, name = hits[0][2], hits[0][3]
+    db.log("info", f"test record channel {name} ({sid})")
+    return sid, name
+
+
+def start_now(
+    settings: Settings,
+    *,
+    title: str,
+    duration_min: int,
+    sport: str = "nfl",
+    stream_id: int | None = None,
+    category_id: str | None = None,
+    group_name: str | None = None,
+    channel_name: str | None = None,
+) -> dict:
+    if capture._slot.locked():
+        raise RuntimeError("slot busy — a recording is already running")
+    minutes = max(1, min(int(duration_min or 5), 20))
+    sid, name = resolve_channel(settings, stream_id, category_id, group_name, channel_name)
+    now = int(time.time())
+    eid = f"test-{now}"
+    end = now + minutes * 60
+    title = (title or "Test capture").strip()
+    db.execute(
+        """INSERT INTO events (id, sport, title, start_utc, end_utc, home, away, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        (eid, sport or "nfl", title, now, end, None, None, "test"),
+    )
+    jid = db.execute("INSERT INTO jobs (event_id, status) VALUES (?, 'queued')", (eid,))
+    db.execute(
+        "UPDATE jobs SET stream_id=?, channel_name=?, rec_end_utc=?, scheduled_end_utc=? WHERE id=?",
+        (sid, name, end, end, jid),
+    )
+    dest = _dest(settings, {"sport": sport or "nfl", "title": title, "start_utc": now})
+    url = xtream.stream_url(settings, sid)
+    db.log("info", f"test record {title} on {name} for {minutes} min → {dest}")
+    return {
+        "ok": True,
+        "job_id": jid,
+        "event_id": eid,
+        "stream_id": sid,
+        "channel_name": name,
+        "minutes": minutes,
+        "url": url,
+        "dest": str(dest),
+        "duration_s": minutes * 60,
+        "path": str(dest / "event.ts"),
+    }
 
 
 def _pad(settings: Settings, event: dict) -> tuple[int, int]:
