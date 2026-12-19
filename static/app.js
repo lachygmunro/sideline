@@ -109,7 +109,7 @@ function intent(r) {
   if (r.status === "recording") return { cls: "busy", text: "Recording now" };
   if (r.status === "queued") return { cls: "busy", text: "Starting…" };
   if (r.channel_name) return { cls: "ok", text: `Will use ${r.channel_name}` };
-  return { cls: "busy", text: "Queued — pick channels on Follows" };
+  return { cls: "ok", text: "Queued — preferred channel, then fallback groups" };
 }
 
 function drawUpcoming(rows) {

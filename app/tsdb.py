@@ -131,12 +131,25 @@ def _collect(raw: list, sport: str, duration_s: int, team_name: str | None, team
 
 
 def fetch_nba(key: str, duration_min: int, team_name: str = "Celtics", team_id: str | None = None) -> list[dict]:
+    from app import espn
+
     dur = duration_min * 60
     tid = team_id or (CELTICS_ID if "celtic" in (team_name or "").lower() else None)
     into: dict[str, dict] = {}
+    try:
+        for n in espn.fetch_nba(team_name, duration_min):
+            into[n["id"]] = n
+    except Exception:
+        pass
     if tid:
-        _collect(_get(key, f"eventsnext.php?id={tid}").get("events") or [], "nba", dur, None, None, into)
-    _collect(_get(key, f"eventsnextleague.php?id={NBA_LEAGUE}").get("events") or [], "nba", dur, team_name, tid, into)
+        try:
+            _collect(_get(key, f"eventsnext.php?id={tid}").get("events") or [], "nba", dur, None, None, into)
+        except Exception:
+            pass
+    try:
+        _collect(_get(key, f"eventsnextleague.php?id={NBA_LEAGUE}").get("events") or [], "nba", dur, team_name, tid, into)
+    except Exception:
+        pass
     if not _is_test(key):
         year = datetime.now(timezone.utc).year
         for season in (f"{year}-{year + 1}", f"{year - 1}-{year}", str(year)):
