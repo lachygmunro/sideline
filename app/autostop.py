@@ -66,8 +66,10 @@ def tick(settings: Settings) -> None:
             continue
         _last_poll[jid] = now
         try:
-            status = tsdb.lookup_status(settings.tsdb_api_key, j["event_id"])
-            live = tsdb.in_livescore(settings.tsdb_api_key, j["event_id"], j["sport"])
+            eid = j["event_id"]
+            tsdb_id = eid[5:] if str(eid).startswith("espn-") else eid
+            status = tsdb.lookup_status(settings.tsdb_api_key, tsdb_id) if not str(eid).startswith("espn-") else None
+            live = tsdb.in_livescore(settings.tsdb_api_key, tsdb_id, j["sport"])
         except Exception as e:
             db.log("warn", f"auto-stop poll failed: {e}")
             continue
