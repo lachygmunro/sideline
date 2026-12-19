@@ -36,13 +36,32 @@ body {
 }
 .brand { display: flex; gap: 12px; align-items: center; min-width: 0; }
 .mark {
-  width: 40px; height: 40px; border-radius: 12px; flex-shrink: 0;
+  width: 44px; height: 44px; border-radius: 13px; flex-shrink: 0;
   box-shadow: 0 0 0 4px rgba(200, 240, 108, 0.12), 0 8px 20px rgba(0, 0, 0, 0.25);
   display: grid; place-items: center;
 }
-.mark svg { display: block; }
-h1 { margin: 0; font-size: 22px; letter-spacing: -0.04em; font-weight: 720; }
-.lede { margin: 2px 0 0; color: var(--muted); font-size: 12.5px; }
+.mark svg { display: block; width: 44px; height: 44px; }
+.wordmark {
+  display: flex; align-items: baseline; gap: 10px 14px; flex-wrap: wrap;
+  min-width: 0;
+}
+.wordmark h1 {
+  margin: 0;
+  font-family: "Fraunces", Georgia, "Times New Roman", serif;
+  font-style: italic;
+  font-optical-sizing: auto;
+  font-size: 34px;
+  font-weight: 600;
+  letter-spacing: -0.045em;
+  line-height: 1;
+}
+.lede {
+  margin: 0;
+  color: var(--muted);
+  font-size: 11px;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
 .tabs {
   display: flex; flex-wrap: wrap; gap: 2px; padding: 4px;
   background: #0e1412; border: 1px solid var(--line); border-radius: 999px;
