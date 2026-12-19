@@ -199,16 +199,46 @@ def fetch_ufc(key: str, duration_min: int) -> list[dict]:
         _collect(_get(key, f"eventsnextleague.php?id={UFC_LEAGUE}").get("events") or [], "ufc", dur, None, None, into)
     except Exception:
         pass
-    hours = {e["start_utc"] // 3600 for e in into.values()}
     try:
         for n in espn.fetch_ufc(duration_min):
-            if n["start_utc"] // 3600 in hours:
-                continue
             into[n["id"]] = n
-            hours.add(n["start_utc"] // 3600)
     except Exception:
         pass
-    return sorted(into.values(), key=lambda e: e["start_utc"])
+    return _dedupe_ufc(sorted(into.values(), key=lambda e: e["start_utc"]))
+
+
+def _dedupe_ufc(events: list[dict]) -> list[dict]:
+    from app import match
+
+    groups: list[dict] = []
+    for e in events:
+        fp = match.ufc_fingerprint(e["title"])
+        placed = False
+        if fp:
+            for g in groups:
+                if g["fp"] and (fp <= g["fp"] or g["fp"] <= fp):
+                    g["items"].append(e)
+                    g["fp"] = g["fp"] | fp
+                    placed = True
+                    break
+        if not placed:
+            groups.append({"fp": fp or frozenset(), "items": [e]})
+    out = []
+    for g in groups:
+        items = g["items"]
+        if len(items) == 1:
+            out.append(items[0])
+            continue
+        primary = next((x for x in items if not str(x["id"]).startswith("espn-")), items[0])
+        timed = [x for x in items if x["start_utc"] % 86400]
+        chosen = timed[0] if timed else max(items, key=lambda x: x["start_utc"])
+        dur = primary["end_utc"] - primary["start_utc"]
+        merged = dict(primary)
+        merged["start_utc"] = chosen["start_utc"]
+        merged["end_utc"] = chosen["start_utc"] + dur
+        merged["title"] = max((x["title"] for x in items), key=len)
+        out.append(merged)
+    return sorted(out, key=lambda e: e["start_utc"])
 
 
 def lookup_status(key: str, event_id: str) -> str | None:

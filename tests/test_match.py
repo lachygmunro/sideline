@@ -1,6 +1,6 @@
 import unittest
 
-from app.match import event_sides, shows_both_teams, ufc_match, score_blob
+from app.match import event_sides, shows_both_teams, ufc_match, score_blob, ufc_fingerprint
 
 
 class MatchTests(unittest.TestCase):
@@ -14,6 +14,11 @@ class MatchTests(unittest.TestCase):
         self.assertTrue(ufc_match("UFC 336 PPV", "UFC 336: Van vs Kape"))
         self.assertTrue(ufc_match("Van vs Kape", "UFC Fight Night Van vs Kape"))
         self.assertFalse(ufc_match("UFC Fight Night", "UFC 336: Van vs Kape"))
+
+    def test_ufc_fingerprint_merges_accent_and_number(self):
+        a = ufc_fingerprint("UFC Fight Night 296 Rodríguez vs Garcia")
+        b = ufc_fingerprint("UFC Fight Night: Rodriguez vs Garcia")
+        self.assertTrue(a and b and (a <= b or b <= a))
 
     def test_score_ranks_both_teams_first(self):
         a, b = event_sides("Boston Celtics vs Miami Heat")
