@@ -14,7 +14,7 @@ docker compose up -d --build
 
 UI: http://localhost:1876
 
-Volumes: `./data/config` (SQLite) and `./data/media` (recordings). On Windows, point the media bind at your sports folder, e.g. `D:/Media/Sports:/media`.
+Volumes: `./data/config` (SQLite) and `D:/Media/Sports` → `/media` (same recordings folder as DVarr).
 
 ## Behaviour
 

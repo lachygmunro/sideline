@@ -15,4 +15,4 @@ services:
       - DVARR_TSDB_API_KEY=${DVARR_TSDB_API_KEY:-}
     volumes:
       - ./data/config:/config
-      - ./data/media:/media
+      - D:/Media/Sports:/media
