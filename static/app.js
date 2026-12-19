@@ -123,9 +123,9 @@ function drawUpcoming(rows) {
     ? `<p class="empty muted">Nothing left to record for the teams you follow. Finished games are on <b>Recordings</b>.
        The free TheSportsDB key only returns a few next events — a premium key in Settings fills the season.</p>`
     : `${section("Next 2 weeks", soon)}${section("Later", later)}`;
-  view.innerHTML = `<div class="row"><h2>Upcoming</h2>
+  view.innerHTML = `<div class="page-head"><h2>Upcoming</h2>
     <button class="primary" id="refresh">Refresh</button></div>
-    <p class="muted">Record queue, soonest first. <b>Match preview</b> scores channel names without opening a live stream.</p>
+    <p class="muted page-lead">Record queue, soonest first. <b>Match preview</b> scores channel names without opening a live stream.</p>
     <p id="calmsg" class="muted"></p>${body}`;
   view.querySelectorAll(".preview").forEach((btn) => {
     btn.onclick = async () => {
@@ -185,7 +185,7 @@ function section(title, rows) {
 }
 
 function drawRecs(rows, s = {}) {
-  const where = `<p class="muted">Saved to <code>D:\\Media\\Sports</code> (container <code>${esc(s.media_dir || "/media")}</code>).
+  const where = `<p class="muted page-lead">Saved to <code>D:\\Media\\Sports</code> (container <code>${esc(s.media_dir || "/media")}</code>).
     Example: <code>NBA\\Season 2026\\2026-12-21 Boston Celtics vs Detroit Pistons\\event.ts</code></p>`;
   const body = !rows.length
     ? `<p class="empty muted">Nothing captured yet. This list fills when a job is recording or finished — Upcoming is the queue, not the library.</p>`
@@ -194,17 +194,17 @@ function drawRecs(rows, s = {}) {
       <td>${when(r.start_utc)}</td><td>${r.title}</td><td>${badge(r.status)}</td>
       <td class="muted">${esc(r.path || r.error || "")}</td>
     </tr>`).join("")}</tbody></table>`;
-  view.innerHTML = `<h2>Recordings</h2>${where}${body}`;
+  view.innerHTML = `<div class="page-head"><h2>Recordings</h2></div>${where}${body}`;
 }
 
 function drawLogs(rows) {
-  view.innerHTML = `<h2>Logs</h2>` + rows.map((r) =>
+  view.innerHTML = `<div class="page-head"><h2>Logs</h2></div>` + rows.map((r) =>
     `<div class="card"><span class="muted">${when(r.ts)}</span> <b>${r.level}</b> ${r.msg}</div>`
   ).join("");
 }
 
 function drawSettings(s) {
-  view.innerHTML = `<h2>Settings</h2>
+  view.innerHTML = `<div class="page-head"><h2>Settings</h2></div>
     <form id="sform" class="card">
       <h3>Xtream</h3>
       <div class="row">
@@ -299,7 +299,7 @@ async function drawFollows(follows) {
   const catWarn = cats.length
     ? ""
     : `<p class="err">No Xtream groups yet — save the panel URL in Settings, ping it, then come back.</p>`;
-  view.innerHTML = `<h2>Follows</h2>${catWarn}
+  view.innerHTML = `<div class="page-head"><h2>Follows</h2></div>${catWarn}
     ${follows.map((f) => followCard(f)).join("")}
     <div class="card">
       <h3>Add follow</h3>
