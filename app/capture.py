@@ -18,6 +18,7 @@ from app.config import Settings
 UA = xtream.UA
 _slot = asyncio.Lock()
 _stops: dict[int, asyncio.Event] = {}
+_tasks: dict[int, asyncio.Task] = {}
 
 
 async def _wait(stop: asyncio.Event, seconds: float) -> None:
@@ -27,7 +28,26 @@ async def _wait(stop: asyncio.Event, seconds: float) -> None:
         pass
 
 
-def request_stop(job_id: int) -> dict:
+def _mark_stopped(job_id: int, why: str) -> None:
+    db.execute(
+        "UPDATE jobs SET status=?, error=?, rec_end_utc=?, ended_utc=? WHERE id=?",
+        ("stopped", why[:400], int(time.time()), int(time.time()), job_id),
+    )
+
+
+def reap_orphans() -> None:
+    """Jobs left 'recording' after a container restart are not actually capturing."""
+    now = int(time.time())
+    rows = db.q("SELECT id, status FROM jobs WHERE status IN ('recording', 'queued')")
+    for row in rows:
+        db.execute(
+            "UPDATE jobs SET status=?, error=?, ended_utc=? WHERE id=?",
+            ("stopped", "interrupted by restart", now, row["id"]),
+        )
+        db.log("warn", f"job {row['id']} stopped — leftover {row['status']} after restart")
+
+
+async def request_stop(job_id: int) -> dict:
     rows = db.q("SELECT id, status FROM jobs WHERE id = ?", (job_id,))
     if not rows:
         raise RuntimeError("job not found")
@@ -37,14 +57,21 @@ def request_stop(job_id: int) -> dict:
     now = int(time.time())
     db.execute("UPDATE jobs SET rec_end_utc=? WHERE id=?", (now, job_id))
     ev = _stops.get(job_id)
+    task = _tasks.get(job_id)
     if ev:
         ev.set()
-    if st in ("queued", "pending") and job_id not in _stops:
-        db.execute(
-            "UPDATE jobs SET status=?, error=?, ended_utc=? WHERE id=?",
-            ("stopped", "stopped by user", now, job_id),
-        )
-    db.log("info", f"job {job_id} stop requested")
+    if task and not task.done():
+        task.cancel()
+        try:
+            await asyncio.wait_for(task, timeout=8)
+        except (TimeoutError, asyncio.CancelledError):
+            pass
+        except Exception:
+            pass
+    still = db.q("SELECT status FROM jobs WHERE id = ?", (job_id,))
+    if still and still[0]["status"] in ("recording", "queued", "pending"):
+        _mark_stopped(job_id, "stopped by user")
+    db.log("info", f"job {job_id} stopped")
     return {"ok": True, "job_id": job_id}
 
 
@@ -102,7 +129,10 @@ async def _open(client: httpx.AsyncClient, url: str, origin_netloc: str) -> http
         for _ in range(8):
             req = client.build_request("GET", cur, headers={"User-Agent": UA, "Accept": "*/*"})
             try:
-                r = await client.send(req, stream=True, follow_redirects=False)
+                r = await asyncio.wait_for(
+                    client.send(req, stream=True, follow_redirects=False),
+                    timeout=20,
+                )
             except httpx.ConnectError as e:
                 last = e
                 db.log("warn", f"open connect {redact(cur)}: {e}")
@@ -191,7 +221,8 @@ async def record_url(
     headers = {"User-Agent": UA, "Accept": "*/*", "Referer": xtream._base(settings) + "/"}
     working = url
     try:
-        async with httpx.AsyncClient(timeout=None, headers=headers, verify=False, http2=False) as client:
+        timeout = httpx.Timeout(connect=10.0, read=None, write=20.0, pool=10.0)
+        async with httpx.AsyncClient(timeout=timeout, headers=headers, verify=False, http2=False) as client:
             while time.time() < get_end() and not stop.is_set():
                 resp = None
                 for cand in [working] + [c for c in candidates if c != working]:
@@ -241,6 +272,8 @@ async def record_url(
                     except Exception:
                         pass
                     await _wait(stop, 2)
+    except asyncio.CancelledError:
+        stop.set()
     finally:
         try:
             proc.stdin.close()
@@ -271,44 +304,51 @@ async def record_url(
 
 
 async def run_job(settings: Settings, job_id: int, url: str, dest: Path, duration_s: int) -> None:
-    if _slot.locked():
-        db.execute("UPDATE jobs SET status=?, error=? WHERE id=?", ("missed", "slot busy", job_id))
-        db.log("warn", f"job {job_id} missed — slot busy")
-        return
-    async with _slot:
-        stop = asyncio.Event()
-        _stops[job_id] = stop
-        cur = db.q("SELECT status, rec_end_utc FROM jobs WHERE id = ?", (job_id,))
-        if cur and cur[0]["status"] in ("stopped", "missed", "failed", "done"):
-            db.log("info", f"job {job_id} not started — already {cur[0]['status']}")
-            _stops.pop(job_id, None)
+    me = asyncio.current_task()
+    if me:
+        _tasks[job_id] = me
+    try:
+        if _slot.locked():
+            db.execute("UPDATE jobs SET status=?, error=? WHERE id=?", ("missed", "slot busy", job_id))
+            db.log("warn", f"job {job_id} missed — slot busy")
             return
-        if cur and cur[0]["rec_end_utc"] and int(cur[0]["rec_end_utc"]) <= int(time.time()):
-            stop.set()
-        db.execute(
-            "UPDATE jobs SET status=?, started_utc=? WHERE id=?",
-            ("recording", int(time.time()), job_id),
-        )
-        db.log("info", f"job {job_id} recording {redact(url)}")
-        try:
-            def get_end() -> int:
-                rows = db.q("SELECT rec_end_utc FROM jobs WHERE id = ?", (job_id,))
-                if rows and rows[0]["rec_end_utc"]:
-                    return int(rows[0]["rec_end_utc"])
-                return int(time.time()) + duration_s
+        async with _slot:
+            stop = asyncio.Event()
+            _stops[job_id] = stop
+            cur = db.q("SELECT status, rec_end_utc FROM jobs WHERE id = ?", (job_id,))
+            if cur and cur[0]["status"] in ("stopped", "missed", "failed", "done"):
+                db.log("info", f"job {job_id} not started — already {cur[0]['status']}")
+                return
+            if cur and cur[0]["rec_end_utc"] and int(cur[0]["rec_end_utc"]) <= int(time.time()):
+                stop.set()
+            db.execute(
+                "UPDATE jobs SET status=?, started_utc=? WHERE id=?",
+                ("recording", int(time.time()), job_id),
+            )
+            db.log("info", f"job {job_id} recording {redact(url)}")
+            try:
+                def get_end() -> int:
+                    rows = db.q("SELECT rec_end_utc FROM jobs WHERE id = ?", (job_id,))
+                    if rows and rows[0]["rec_end_utc"]:
+                        return int(rows[0]["rec_end_utc"])
+                    return int(time.time()) + duration_s
 
-            path = await record_url(settings, url, dest, get_end, stop)
-            db.execute(
-                "UPDATE jobs SET status=?, path=?, ended_utc=? WHERE id=?",
-                ("done", str(path), int(time.time()), job_id),
-            )
-            db.log("info", f"job {job_id} done → {path}")
-        except Exception as e:
-            stopped = stop.is_set() or "stopped" in str(e).lower()
-            db.execute(
-                "UPDATE jobs SET status=?, error=?, ended_utc=? WHERE id=?",
-                ("stopped" if stopped else "failed", str(e)[:400], int(time.time()), job_id),
-            )
-            db.log("info" if stopped else "error", f"job {job_id} {'stopped' if stopped else 'failed'}: {e}")
-        finally:
-            _stops.pop(job_id, None)
+                path = await record_url(settings, url, dest, get_end, stop)
+                db.execute(
+                    "UPDATE jobs SET status=?, path=?, ended_utc=? WHERE id=?",
+                    ("done", str(path), int(time.time()), job_id),
+                )
+                db.log("info", f"job {job_id} done → {path}")
+            except asyncio.CancelledError:
+                _mark_stopped(job_id, "stopped by user")
+                db.log("info", f"job {job_id} stopped")
+            except Exception as e:
+                stopped = stop.is_set() or "stopped" in str(e).lower()
+                db.execute(
+                    "UPDATE jobs SET status=?, error=?, ended_utc=? WHERE id=?",
+                    ("stopped" if stopped else "failed", str(e)[:400], int(time.time()), job_id),
+                )
+                db.log("info" if stopped else "error", f"job {job_id} {'stopped' if stopped else 'failed'}: {e}")
+    finally:
+        _stops.pop(job_id, None)
+        _tasks.pop(job_id, None)

@@ -34,6 +34,9 @@ async def lifespan(_app: FastAPI):
     db.connect(settings.config_dir)
     db.apply_overlay(settings)
     db.log("info", "sideline started")
+    from app import capture
+
+    capture.reap_orphans()
     if not db.q("SELECT id FROM follows"):
         db.execute(
             "INSERT INTO follows (sport, team_id, team_name) VALUES (?, ?, ?)",
@@ -297,11 +300,11 @@ async def record_now(body: RecordNowIn, _: str = Depends(require_user)):
 
 
 @app.post("/api/recordings/{job_id}/stop")
-def stop_recording(job_id: int, _: str = Depends(require_user)):
+async def stop_recording(job_id: int, _: str = Depends(require_user)):
     from app import capture
 
     try:
-        return capture.request_stop(job_id)
+        return await capture.request_stop(job_id)
     except RuntimeError as e:
         raise HTTPException(400, str(e)) from e
 
