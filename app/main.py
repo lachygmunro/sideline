@@ -245,6 +245,22 @@ def upcoming(_: str = Depends(require_user)):
     )
 
 
+@app.get("/api/upcoming/{eid}/match")
+def preview_match(eid: str, epg: bool = False, _: str = Depends(require_user)):
+    rows = db.q("SELECT * FROM events WHERE id = ?", (eid,))
+    if not rows:
+        raise HTTPException(404, "event not found")
+    event = rows[0]
+    follow = scheduler.follow_for(event)
+    hits = scheduler.rank_candidates(settings, event, follow, use_epg=epg)
+    return {
+        "event": event["title"],
+        "follow": (follow or {}).get("team_name"),
+        "epg": epg,
+        "candidates": hits[:25],
+    }
+
+
 @app.get("/api/recordings")
 def recordings(_: str = Depends(require_user)):
     return db.q(
