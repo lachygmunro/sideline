@@ -222,12 +222,21 @@ async def _cffi_loop(
     db.log("info", "capture via curl_cffi (Chrome TLS, HTTP/1.1, VLC UA)")
     origin_netloc = urlparse(url).netloc or origin_netloc
     cur0 = url
+    o = urlparse("http://" + origin_netloc)
+    funnel = o.hostname or ""
     kw = {"impersonate": "chrome120", "verify": False, "headers": _hop_headers()}
     try:
         kw["http_version"] = CurlHttpVersion.V1_1
     except Exception:
         pass
     async with AsyncSession(**kw) as s:
+        try:
+            from curl_cffi import CurlOpt
+
+            s.curl.setopt(CurlOpt.CONNECT_TO, [f":443:{funnel}:443", f":80:{funnel}:80"])
+            db.log("info", f"cffi connect-to {funnel} (CDN Host/SNI preserved)")
+        except Exception as e:
+            db.log("warn", f"cffi connect-to unavailable: {e}")
         while time.time() < get_end() and not stop.is_set():
             cur = cur0
             got = 0
@@ -235,22 +244,29 @@ async def _cffi_loop(
                 for _ in range(10):
                     if stop.is_set() or time.time() >= get_end():
                         break
-                    resp = await s.get(cur, allow_redirects=False, stream=True)
+                    get_kw = {"allow_redirects": False, "stream": True}
+                    cdn = urlparse(cur).hostname
+                    if funnel and cdn and cdn.lower() != funnel.lower():
+                        get_kw["resolve"] = [f"{cdn}:443:{funnel}", f"{cdn}:80:{funnel}"]
+                    try:
+                        resp = await s.get(cur, **get_kw)
+                    except TypeError:
+                        get_kw.pop("resolve", None)
+                        resp = await s.get(cur, **get_kw)
                     code = resp.status_code
                     loc = resp.headers.get("location") or resp.headers.get("Location")
                     if code in (301, 302, 303, 307, 308) and loc:
                         raw = urljoin(cur, loc)
-                        aligned = align_url(raw, origin_netloc)
                         db.log(
                             "info",
-                            f"cffi redirect {code} {redact(cur)} → {redact(aligned)} "
-                            f"(location host {urlparse(raw).hostname})",
+                            f"cffi redirect {code} {redact(cur)} → {redact(raw)} "
+                            f"(keep location host {urlparse(raw).hostname})",
                         )
                         try:
                             await resp.aclose()
                         except Exception:
                             pass
-                        cur = aligned
+                        cur = raw
                         continue
                     if code == 503 or code >= 400:
                         snippet = b""
@@ -299,15 +315,16 @@ async def _cffi_loop(
 
 
 def _connect_to_args(origin_netloc: str) -> list[str]:
+    """TCP to the panel host; keep the Location hostname as Host/SNI (sanc-12 → 761)."""
     o = urlparse("http://" + origin_netloc)
     host = o.hostname
     if not host:
         return []
     https = str(o.port or 443)
-    http = str(o.port or 80)
+    http = str(80 if not o.port or o.port in (80, 443) else o.port)
     return [
-        "--connect-to", f"*:443:{host}:{https}",
-        "--connect-to", f"*:80:{host}:{http}",
+        "--connect-to", f":443:{host}:{https}",
+        "--connect-to", f":80:{host}:{http}",
     ]
 
 
@@ -322,20 +339,18 @@ async def _curl_loop(
     curl = shutil.which("curl")
     if not curl:
         return
-    uas = [UA, "TiviMate/4.7.0 (Linux; Android 13)", "Lavf/60.16.100"]
     i = 0
     while time.time() < get_end() and not stop.is_set():
         cand = candidates[i % len(candidates)]
-        ua = uas[i % len(uas)]
         i += 1
         cmd = [
             curl, "-sS", "-L", "--http1.1", "-k", "--max-redirs", "10",
-            "-A", ua, "-H", "Accept: */*", "-H", "Accept-Encoding: identity",
+            "-A", UA, "-H", "Accept: */*",
             "--connect-timeout", "15", "-N",
             *(_connect_to_args(origin_netloc)),
             cand,
         ]
-        db.log("info", f"curl {redact(cand)} ua={ua.split('/')[0]}")
+        db.log("info", f"curl {redact(cand)} {_connect_to_args(origin_netloc)}")
         p = await asyncio.create_subprocess_exec(
             *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
@@ -440,8 +455,12 @@ async def record_url(
         candidates = [url] + candidates
     working = url
     try:
-        used_cffi = await _cffi_loop(working, origin, proc.stdin, get_end, stop)
-        if not used_cffi:
+        if shutil.which("curl"):
+            db.log("info", "capture via curl -L --connect-to panel (CDN Host/SNI kept)")
+            await _curl_loop(working, candidates, origin, proc.stdin, get_end, stop)
+        else:
+            used_cffi = await _cffi_loop(working, origin, proc.stdin, get_end, stop)
+        if not shutil.which("curl") and not used_cffi:
             timeout = httpx.Timeout(connect=10.0, read=None, write=20.0, pool=10.0)
             async with httpx.AsyncClient(timeout=timeout, headers=_hop_headers(), verify=False, http2=False) as client:
                 while time.time() < get_end() and not stop.is_set():
