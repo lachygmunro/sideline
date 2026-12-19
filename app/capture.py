@@ -159,7 +159,18 @@ async def _open(
         if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("location"):
             nxt = urljoin(cur, r.headers["location"])
             aligned = align_url(nxt, origin_netloc)
-            db.log("info", f"redirect {r.status_code} {redact(cur)} → {redact(aligned)}")
+            db.log(
+                "info",
+                f"redirect {r.status_code} {redact(cur)} → {redact(aligned)} "
+                f"(location host {urlparse(nxt).hostname})",
+            )
+            # DVarr Disposes the 302 (reads the body) so the login slot is released
+            # before GET /stream. Closing without draining can leave the /live
+            # connection counted as still watching.
+            try:
+                await r.aread()
+            except Exception:
+                pass
             await r.aclose()
             referer = cur
             cur = aligned
@@ -192,6 +203,99 @@ async def _open(
             break
         return r
     raise last or RuntimeError("open failed")
+
+
+async def _cffi_loop(
+    url: str,
+    origin_netloc: str,
+    ffmpeg_in,
+    get_end: Callable[[], int],
+    stop: asyncio.Event,
+) -> bool:
+    """Same hop logic as DVarr preview, with Chrome TLS (CPython JA3 often 503s Silk Surfer /stream)."""
+    try:
+        from curl_cffi import CurlHttpVersion
+        from curl_cffi.requests import AsyncSession
+    except ImportError:
+        return False
+
+    db.log("info", "capture via curl_cffi (Chrome TLS, HTTP/1.1, VLC UA)")
+    origin_netloc = urlparse(url).netloc or origin_netloc
+    cur0 = url
+    kw = {"impersonate": "chrome120", "verify": False, "headers": _hop_headers()}
+    try:
+        kw["http_version"] = CurlHttpVersion.V1_1
+    except Exception:
+        pass
+    async with AsyncSession(**kw) as s:
+        while time.time() < get_end() and not stop.is_set():
+            cur = cur0
+            got = 0
+            try:
+                for _ in range(10):
+                    if stop.is_set() or time.time() >= get_end():
+                        break
+                    resp = await s.get(cur, allow_redirects=False, stream=True)
+                    code = resp.status_code
+                    loc = resp.headers.get("location") or resp.headers.get("Location")
+                    if code in (301, 302, 303, 307, 308) and loc:
+                        raw = urljoin(cur, loc)
+                        aligned = align_url(raw, origin_netloc)
+                        db.log(
+                            "info",
+                            f"cffi redirect {code} {redact(cur)} → {redact(aligned)} "
+                            f"(location host {urlparse(raw).hostname})",
+                        )
+                        try:
+                            await resp.aclose()
+                        except Exception:
+                            pass
+                        cur = aligned
+                        continue
+                    if code == 503 or code >= 400:
+                        snippet = b""
+                        try:
+                            snippet = await resp.acontent()
+                        except Exception:
+                            pass
+                        try:
+                            await resp.aclose()
+                        except Exception:
+                            pass
+                        db.log("warn", f"cffi {code} {redact(cur)} {snippet[:80]!r}")
+                        break
+                    aiter = getattr(resp, "aiter_content", None) or getattr(resp, "aiter_bytes", None)
+                    if aiter is None:
+                        body = await resp.acontent()
+                        if body:
+                            ffmpeg_in.write(body)
+                            await ffmpeg_in.drain()
+                            got += len(body)
+                        await resp.aclose()
+                        break
+                    async for chunk in aiter():
+                        if time.time() >= get_end() or stop.is_set():
+                            break
+                        if not chunk:
+                            continue
+                        if got == 0 and chunk.lstrip()[:1] == b"{":
+                            db.log("warn", f"cffi JSON {chunk[:80]!r}")
+                            break
+                        ffmpeg_in.write(chunk)
+                        await ffmpeg_in.drain()
+                        got += len(chunk)
+                    try:
+                        await resp.aclose()
+                    except Exception:
+                        pass
+                    break
+            except Exception as e:
+                db.log("warn", f"cffi {type(e).__name__}: {e}")
+            if got:
+                db.log("info", f"cffi wrote {got} bytes")
+            else:
+                await _wait(stop, 4)
+    return True
 
 
 def _connect_to_args(origin_netloc: str) -> list[str]:
@@ -336,57 +440,59 @@ async def record_url(
         candidates = [url] + candidates
     working = url
     try:
-        timeout = httpx.Timeout(connect=10.0, read=None, write=20.0, pool=10.0)
-        async with httpx.AsyncClient(timeout=timeout, headers=_hop_headers(), verify=False, http2=False) as client:
-            while time.time() < get_end() and not stop.is_set():
-                resp = None
-                for cand in [working] + [c for c in candidates if c != working]:
+        used_cffi = await _cffi_loop(working, origin, proc.stdin, get_end, stop)
+        if not used_cffi:
+            timeout = httpx.Timeout(connect=10.0, read=None, write=20.0, pool=10.0)
+            async with httpx.AsyncClient(timeout=timeout, headers=_hop_headers(), verify=False, http2=False) as client:
+                while time.time() < get_end() and not stop.is_set():
+                    resp = None
+                    for cand in [working] + [c for c in candidates if c != working]:
+                        try:
+                            resp = await _open(client, cand, origin, stop)
+                            if cand != working:
+                                db.log("info", f"stream opened {redact(cand)}")
+                                working = cand
+                            break
+                        except Exception as e:
+                            db.log("warn", f"open failed: {e}")
+                            continue
+                    if resp is None:
+                        await _wait(stop, 2)
+                        continue
+                    chunks = resp.aiter_bytes()
                     try:
-                        resp = await _open(client, cand, origin, stop)
-                        if cand != working:
-                            db.log("info", f"stream opened {redact(cand)}")
-                            working = cand
-                        break
+                        first = await anext(chunks, b"")
+                        if not first:
+                            await resp.aclose()
+                            await _wait(stop, 1)
+                            continue
+                        if _looks_hls(first[:64]):
+                            parts = [first]
+                            async for chunk in chunks:
+                                parts.append(chunk)
+                            await resp.aclose()
+                            text = b"".join(parts).decode("utf-8", "replace")
+                            async for seg in _hls_segments(client, text, str(resp.request.url), origin, stop):
+                                if time.time() >= get_end() or stop.is_set():
+                                    break
+                                proc.stdin.write(seg)
+                                await proc.stdin.drain()
+                        else:
+                            proc.stdin.write(first)
+                            await proc.stdin.drain()
+                            async for chunk in chunks:
+                                if time.time() >= get_end() or stop.is_set():
+                                    break
+                                proc.stdin.write(chunk)
+                                await proc.stdin.drain()
+                            await resp.aclose()
                     except Exception as e:
-                        db.log("warn", f"open failed: {e}")
-                        continue
-                if resp is None:
-                    await _wait(stop, 2)
-                    continue
-                chunks = resp.aiter_bytes()
-                try:
-                    first = await anext(chunks, b"")
-                    if not first:
-                        await resp.aclose()
-                        await _wait(stop, 1)
-                        continue
-                    if _looks_hls(first[:64]):
-                        parts = [first]
-                        async for chunk in chunks:
-                            parts.append(chunk)
-                        await resp.aclose()
-                        text = b"".join(parts).decode("utf-8", "replace")
-                        async for seg in _hls_segments(client, text, str(resp.request.url), origin, stop):
-                            if time.time() >= get_end() or stop.is_set():
-                                break
-                            proc.stdin.write(seg)
-                            await proc.stdin.drain()
-                    else:
-                        proc.stdin.write(first)
-                        await proc.stdin.drain()
-                        async for chunk in chunks:
-                            if time.time() >= get_end() or stop.is_set():
-                                break
-                            proc.stdin.write(chunk)
-                            await proc.stdin.drain()
-                        await resp.aclose()
-                except Exception as e:
-                    db.log("warn", f"pipe stalled: {type(e).__name__}; relaunching")
-                    try:
-                        await resp.aclose()
-                    except Exception:
-                        pass
-                    await _wait(stop, 2)
+                        db.log("warn", f"pipe stalled: {type(e).__name__}; relaunching")
+                        try:
+                            await resp.aclose()
+                        except Exception:
+                            pass
+                        await _wait(stop, 2)
     except asyncio.CancelledError:
         stop.set()
     finally:
