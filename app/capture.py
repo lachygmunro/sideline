@@ -212,24 +212,17 @@ def _panel_ip(host: str, port: int = 443) -> str:
 
 
 async def _cffi_get(session, url: str, funnel_host: str, funnel_ip: str):
+    from curl_cffi import CurlOpt
+
     host = urlparse(url).hostname or ""
-    extras = []
-    if funnel_host:
-        extras.append({"connect_to": [f":443:{funnel_host}:443", f":80:{funnel_host}:80"]})
-    if funnel_ip and host:
-        extras.append({"resolve": [f"{host}:443:{funnel_ip}", f"{host}:80:{funnel_ip}"]})
-    extras.append({})
-    last = None
-    for extra in extras:
-        try:
-            return await session.get(url, allow_redirects=False, stream=True, **extra)
-        except TypeError as e:
-            last = e
-            continue
-        except Exception as e:
-            last = e
-            continue
-    raise last or RuntimeError("cffi get failed")
+    kw: dict = {"allow_redirects": False, "stream": True}
+    if funnel_ip and host and host.lower() != (funnel_host or "").lower():
+        # sanc-* is NXDOMAIN; pin it to the panel IP (Host/SNI stay sanc-12).
+        kw["curl_options"] = {
+            CurlOpt.RESOLVE: [f"{host}:443:{funnel_ip}", f"{host}:80:{funnel_ip}"],
+        }
+        db.log("info", f"cffi GET {redact(url)} via {funnel_ip}")
+    return await session.get(url, **kw)
 
 
 async def _cffi_loop(
