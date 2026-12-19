@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import shutil
+import socket
 import subprocess
 import time
 from collections.abc import Callable
@@ -205,6 +206,32 @@ async def _open(
     raise last or RuntimeError("open failed")
 
 
+def _panel_ip(host: str, port: int = 443) -> str:
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    return infos[0][4][0]
+
+
+async def _cffi_get(session, url: str, funnel_host: str, funnel_ip: str):
+    host = urlparse(url).hostname or ""
+    extras = []
+    if funnel_host:
+        extras.append({"connect_to": [f":443:{funnel_host}:443", f":80:{funnel_host}:80"]})
+    if funnel_ip and host:
+        extras.append({"resolve": [f"{host}:443:{funnel_ip}", f"{host}:80:{funnel_ip}"]})
+    extras.append({})
+    last = None
+    for extra in extras:
+        try:
+            return await session.get(url, allow_redirects=False, stream=True, **extra)
+        except TypeError as e:
+            last = e
+            continue
+        except Exception as e:
+            last = e
+            continue
+    raise last or RuntimeError("cffi get failed")
+
+
 async def _cffi_loop(
     url: str,
     origin_netloc: str,
@@ -212,31 +239,32 @@ async def _cffi_loop(
     get_end: Callable[[], int],
     stop: asyncio.Event,
 ) -> bool:
-    """Same hop logic as DVarr preview, with Chrome TLS (CPython JA3 often 503s Silk Surfer /stream)."""
+    """Chrome TLS like a browser; TCP to 761; Host/SNI from Location (sanc-12). OpenSSL curl is rejected."""
     try:
-        from curl_cffi import CurlHttpVersion
         from curl_cffi.requests import AsyncSession
     except ImportError:
         return False
 
-    db.log("info", "capture via curl_cffi (Chrome TLS, HTTP/1.1, VLC UA)")
     origin_netloc = urlparse(url).netloc or origin_netloc
-    cur0 = url
-    o = urlparse("http://" + origin_netloc)
-    funnel = o.hostname or ""
-    kw = {"impersonate": "chrome120", "verify": False, "headers": _hop_headers()}
+    funnel = urlparse("http://" + origin_netloc).hostname or urlparse(url).hostname or ""
     try:
-        kw["http_version"] = CurlHttpVersion.V1_1
-    except Exception:
-        pass
-    async with AsyncSession(**kw) as s:
+        funnel_ip = _panel_ip(funnel)
+    except OSError as e:
+        db.log("warn", f"cffi resolve {funnel}: {e}")
+        funnel_ip = ""
+    db.log("info", f"capture via curl_cffi Chrome TLS; panel {funnel} ({funnel_ip or 'dns'})")
+    cur0 = url
+    session = None
+    for name in ("chrome131", "chrome124", "chrome120", "chrome"):
         try:
-            from curl_cffi import CurlOpt
-
-            s.curl.setopt(CurlOpt.CONNECT_TO, [f":443:{funnel}:443", f":80:{funnel}:80"])
-            db.log("info", f"cffi connect-to {funnel} (CDN Host/SNI preserved)")
-        except Exception as e:
-            db.log("warn", f"cffi connect-to unavailable: {e}")
+            session = AsyncSession(impersonate=name, verify=False, headers=_hop_headers())
+            db.log("info", f"cffi impersonate {name}")
+            break
+        except Exception:
+            continue
+    if session is None:
+        return False
+    async with session as s:
         while time.time() < get_end() and not stop.is_set():
             cur = cur0
             got = 0
@@ -244,15 +272,7 @@ async def _cffi_loop(
                 for _ in range(10):
                     if stop.is_set() or time.time() >= get_end():
                         break
-                    get_kw = {"allow_redirects": False, "stream": True}
-                    cdn = urlparse(cur).hostname
-                    if funnel and cdn and cdn.lower() != funnel.lower():
-                        get_kw["resolve"] = [f"{cdn}:443:{funnel}", f"{cdn}:80:{funnel}"]
-                    try:
-                        resp = await s.get(cur, **get_kw)
-                    except TypeError:
-                        get_kw.pop("resolve", None)
-                        resp = await s.get(cur, **get_kw)
+                    resp = await _cffi_get(s, cur, funnel, funnel_ip)
                     code = resp.status_code
                     loc = resp.headers.get("location") or resp.headers.get("Location")
                     if code in (301, 302, 303, 307, 308) and loc:
@@ -455,12 +475,8 @@ async def record_url(
         candidates = [url] + candidates
     working = url
     try:
-        if shutil.which("curl"):
-            db.log("info", "capture via curl -L --connect-to panel (CDN Host/SNI kept)")
-            await _curl_loop(working, candidates, origin, proc.stdin, get_end, stop)
-        else:
-            used_cffi = await _cffi_loop(working, origin, proc.stdin, get_end, stop)
-        if not shutil.which("curl") and not used_cffi:
+        used_cffi = await _cffi_loop(working, origin, proc.stdin, get_end, stop)
+        if not used_cffi:
             timeout = httpx.Timeout(connect=10.0, read=None, write=20.0, pool=10.0)
             async with httpx.AsyncClient(timeout=timeout, headers=_hop_headers(), verify=False, http2=False) as client:
                 while time.time() < get_end() and not stop.is_set():
