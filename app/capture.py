@@ -211,33 +211,14 @@ def _panel_ip(host: str, port: int = 443) -> str:
     return infos[0][4][0]
 
 
-def _tls_target(url: str, funnel_host: str) -> tuple[str, dict[str, str]]:
-    """SNI/TCP use 761 (real cert). HTTP Host stays the Location host (sanc-N)."""
-    u = urlparse(url)
-    loc = u.hostname or ""
-    headers = dict(_hop_headers())
-    if funnel_host and loc and loc.lower() != funnel_host.lower():
-        netloc = f"{funnel_host}:{u.port}" if u.port else funnel_host
-        tls = urlunparse((u.scheme, netloc, u.path, u.params, u.query, u.fragment))
-        headers["Host"] = loc
-        return tls, headers
-    return url, headers
-
-
-async def _cffi_get(session, url: str, funnel_host: str, funnel_ip: str):
+async def _cffi_get(session, url: str):
     from curl_cffi import CurlHttpVersion
 
-    tls_url, headers = _tls_target(url, funnel_host)
-    loc = urlparse(url).hostname or ""
-    sni = urlparse(tls_url).hostname or ""
-    if loc and sni and loc.lower() != sni.lower():
-        db.log("info", f"cffi GET {redact(tls_url)} Host {loc} SNI {sni} ({funnel_ip or 'dns'})")
-    session.curl_options = {}
+    db.log("info", f"cffi GET {redact(url)}")
     return await session.get(
-        tls_url,
+        url,
         allow_redirects=False,
         stream=True,
-        headers=headers,
         http_version=CurlHttpVersion.V1_1,
     )
 
@@ -249,7 +230,7 @@ async def _cffi_loop(
     get_end: Callable[[], int],
     stop: asyncio.Event,
 ) -> bool:
-    """Chrome TLS to the panel host (SNI 761); Host header from Location (sanc-N)."""
+    """Chrome TLS; 302 Location host rewritten to the panel like DVarr (sanc-N is NXDOMAIN)."""
     try:
         from curl_cffi.requests import AsyncSession
     except ImportError:
@@ -291,21 +272,34 @@ async def _cffi_loop(
                 for _ in range(10):
                     if stop.is_set() or time.time() >= get_end():
                         break
-                    resp = await _cffi_get(s, cur, funnel, funnel_ip)
+                    resp = await _cffi_get(s, cur)
                     code = resp.status_code
                     loc = resp.headers.get("location") or resp.headers.get("Location")
                     if code in (301, 302, 303, 307, 308) and loc:
                         raw = urljoin(cur, loc)
+                        aligned = align_url(raw, origin_netloc)
                         db.log(
                             "info",
-                            f"cffi redirect {code} {redact(cur)} → {redact(raw)} "
-                            f"(keep location host {urlparse(raw).hostname})",
+                            f"cffi redirect {code} {redact(cur)} → {redact(aligned)} "
+                            f"(location host {urlparse(raw).hostname})",
                         )
+                        try:
+                            await resp.acontent()
+                        except Exception:
+                            pass
                         try:
                             await resp.aclose()
                         except Exception:
                             pass
-                        cur = raw
+                        cur = aligned
+                        continue
+                    if code in (502, 503) and cur.startswith("https://"):
+                        db.log("warn", f"cffi {code} {redact(cur)}; retry HTTP")
+                        try:
+                            await resp.aclose()
+                        except Exception:
+                            pass
+                        cur = to_http(cur)
                         continue
                     if code == 503 or code >= 400:
                         snippet = b""
@@ -318,6 +312,8 @@ async def _cffi_loop(
                         except Exception:
                             pass
                         db.log("warn", f"cffi {code} {redact(cur)} {snippet[:80]!r}")
+                        if "/stream" in urlparse(cur).path and urlparse(cur0).path.startswith("/live/"):
+                            cur = cur0
                         break
                     aiter = getattr(resp, "aiter_content", None) or getattr(resp, "aiter_bytes", None)
                     if aiter is None:
