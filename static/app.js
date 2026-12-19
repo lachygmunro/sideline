@@ -122,7 +122,7 @@ function drawUpcoming(rows) {
   const body = !rows.length
     ? `<p class="empty muted">Nothing left to record for the teams you follow. Finished games are on <b>Recordings</b>.
        The free TheSportsDB key only returns a few next events — a premium key in Settings fills the season.</p>`
-    : `${section("Next 2 weeks", soon)}${section("Later", later)}`;
+    : `${section("Upcoming - Next 2 weeks", soon)}${section("Upcoming - Later", later)}`;
   view.innerHTML = `<div class="page-head"><h2>Upcoming</h2>
     <button class="primary" id="refresh">Refresh</button></div>
     <p class="muted page-lead">Record queue, soonest first. <b>Match preview</b> scores channel names without opening a live stream.</p>
@@ -162,7 +162,7 @@ function drawUpcoming(rows) {
 function section(title, rows) {
   if (!rows.length) return "";
   let last = "";
-  const parts = [`<h3>${title}</h3>`];
+  const parts = [`<h3 class="section-title">${esc(title)}</h3>`];
   for (const r of rows) {
     const day = dayLabel(r.start_utc);
     if (day !== last) {
