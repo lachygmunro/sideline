@@ -76,6 +76,9 @@ class SettingsIn(BaseModel):
     ufc_post_min: int | None = None
     ufc_duration_min: int | None = None
     tz: str | None = None
+    auto_stop_enabled: int | None = None
+    auto_stop_early: int | None = None
+    auto_stop_cap_min: int | None = None
 
 
 def _public_settings() -> dict:
@@ -93,6 +96,9 @@ def _public_settings() -> dict:
         "ufc_duration_min": settings.ufc_duration_min,
         "tz": settings.tz,
         "media_dir": str(settings.media_dir),
+        "auto_stop_enabled": bool(settings.auto_stop_enabled),
+        "auto_stop_early": bool(settings.auto_stop_early),
+        "auto_stop_cap_min": settings.auto_stop_cap_min,
     }
 
 

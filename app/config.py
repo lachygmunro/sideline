@@ -27,6 +27,10 @@ class Settings(BaseSettings):
 
     tz: str = "UTC"
 
+    auto_stop_enabled: int = 1
+    auto_stop_early: int = 0
+    auto_stop_cap_min: int = 60
+
 
 def get_settings() -> Settings:
     return Settings()

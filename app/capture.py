@@ -6,6 +6,7 @@ import asyncio
 import shutil
 import subprocess
 import time
+from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import urljoin, urlparse, urlunparse
 
@@ -88,7 +89,9 @@ async def _hls_segments(client: httpx.AsyncClient, body: str, playlist_url: str,
         await r.aclose()
 
 
-async def record_url(settings: Settings, url: str, dest_dir: Path, duration_s: int, stop: asyncio.Event) -> Path:
+async def record_url(
+    settings: Settings, url: str, dest_dir: Path, get_end: Callable[[], int], stop: asyncio.Event,
+) -> Path:
     dest_dir.mkdir(parents=True, exist_ok=True)
     scratch = dest_dir / "scratch"
     if scratch.exists():
@@ -110,11 +113,10 @@ async def record_url(settings: Settings, url: str, dest_dir: Path, duration_s: i
         *cmd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
     )
     assert proc.stdin
-    deadline = time.time() + duration_s
     headers = {"User-Agent": UA}
     try:
         async with httpx.AsyncClient(timeout=None, headers=headers, verify=False, http2=False) as client:
-            while time.time() < deadline and not stop.is_set():
+            while time.time() < get_end() and not stop.is_set():
                 try:
                     resp = await _open(client, url, origin)
                 except Exception as e:
@@ -131,7 +133,7 @@ async def record_url(settings: Settings, url: str, dest_dir: Path, duration_s: i
                         text += leftover.decode("utf-8", "replace")
                         await resp.aclose()
                         async for seg in _hls_segments(client, text, str(resp.url), origin):
-                            if time.time() >= deadline or stop.is_set():
+                            if time.time() >= get_end() or stop.is_set():
                                 break
                             proc.stdin.write(seg)
                             await proc.stdin.drain()
@@ -139,7 +141,7 @@ async def record_url(settings: Settings, url: str, dest_dir: Path, duration_s: i
                         proc.stdin.write(first)
                         await proc.stdin.drain()
                         async for chunk in resp.aiter_bytes():
-                            if time.time() >= deadline or stop.is_set():
+                            if time.time() >= get_end() or stop.is_set():
                                 break
                             proc.stdin.write(chunk)
                             await proc.stdin.drain()
@@ -187,7 +189,13 @@ async def run_job(settings: Settings, job_id: int, url: str, dest: Path, duratio
         )
         db.log("info", f"job {job_id} recording")
         try:
-            path = await record_url(settings, url, dest, duration_s, stop)
+            def get_end() -> int:
+                rows = db.q("SELECT rec_end_utc FROM jobs WHERE id = ?", (job_id,))
+                if rows and rows[0]["rec_end_utc"]:
+                    return int(rows[0]["rec_end_utc"])
+                return int(time.time()) + duration_s
+
+            path = await record_url(settings, url, dest, get_end, stop)
             db.execute(
                 "UPDATE jobs SET status=?, path=?, ended_utc=? WHERE id=?",
                 ("done", str(path), int(time.time()), job_id),
