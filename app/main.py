@@ -135,7 +135,15 @@ def xtream_ping(_: str = Depends(require_user)):
     try:
         info = xtream.auth(settings)
         ui = (info or {}).get("user_info") or {}
-        return {"ok": True, "status": ui.get("status"), "exp": ui.get("exp_date")}
+        allowed = ui.get("allowed_output_formats") or []
+        if isinstance(allowed, str):
+            allowed = [allowed]
+        return {
+            "ok": True,
+            "status": ui.get("status"),
+            "exp": ui.get("exp_date"),
+            "allowed_output_formats": allowed,
+        }
     except Exception as e:
         raise HTTPException(502, str(e)) from e
 

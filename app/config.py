@@ -16,7 +16,7 @@ class Settings(BaseSettings):
     xtream_base_url: str = ""
     xtream_username: str = ""
     xtream_password: str = ""
-    xtream_stream_ext: str = "ts"
+    xtream_stream_ext: str = ""
 
     tsdb_api_key: str = "123"
 
