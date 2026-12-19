@@ -118,50 +118,88 @@ def to_http(url: str) -> str:
     return urlunparse(("http", netloc, u.path, u.params, u.query, u.fragment))
 
 
-async def _open(client: httpx.AsyncClient, url: str, origin_netloc: str) -> httpx.Response:
+def _hop_headers(url: str, referer: str | None) -> dict[str, str]:
+    u = urlparse(url)
+    origin = f"{u.scheme}://{u.netloc}"
+    h = {
+        "User-Agent": UA,
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Accept-Encoding": "identity",
+        "Connection": "keep-alive",
+        "Icy-MetaData": "1",
+        "Origin": origin,
+    }
+    if referer:
+        h["Referer"] = referer
+    return h
+
+
+async def _open(
+    client: httpx.AsyncClient,
+    url: str,
+    origin_netloc: str,
+    stop: asyncio.Event | None = None,
+) -> httpx.Response:
     url = align_url(url, origin_netloc)
     last: Exception | None = None
-    attempts = [url]
-    if url.startswith("https://"):
-        attempts.append(to_http(url))
-    for attempt in attempts:
-        cur = attempt
-        for _ in range(8):
-            req = client.build_request("GET", cur, headers={"User-Agent": UA, "Accept": "*/*"})
-            try:
-                r = await asyncio.wait_for(
-                    client.send(req, stream=True, follow_redirects=False),
-                    timeout=20,
-                )
-            except httpx.ConnectError as e:
-                last = e
-                db.log("warn", f"open connect {redact(cur)}: {e}")
-                break
-            except Exception as e:
-                last = e
-                db.log("warn", f"open {type(e).__name__} {redact(cur)}")
-                break
-            if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("location"):
-                nxt = urljoin(cur, r.headers["location"])
-                aligned = align_url(nxt, origin_netloc)
-                db.log("info", f"redirect {r.status_code} {redact(cur)} → {redact(aligned)}")
-                await r.aclose()
-                cur = aligned
+    cur = url
+    referer: str | None = None
+    for _ in range(16):
+        if stop and stop.is_set():
+            raise RuntimeError("stopped by user")
+        req = client.build_request("GET", cur, headers=_hop_headers(cur, referer))
+        try:
+            r = await asyncio.wait_for(
+                client.send(req, stream=True, follow_redirects=False),
+                timeout=20,
+            )
+        except httpx.ConnectError as e:
+            last = e
+            db.log("warn", f"open connect {redact(cur)}: {e}")
+            if cur.startswith("https://"):
+                referer, cur = None, to_http(cur)
                 continue
-            if r.status_code >= 400:
-                snippet = b""
-                try:
-                    snippet = (await r.aread())[:120]
-                except Exception:
-                    pass
-                await r.aclose()
-                last = httpx.HTTPStatusError(
-                    f"{r.status_code} {redact(cur)}", request=req, response=r
-                )
-                db.log("warn", f"open {r.status_code} {redact(cur)} {snippet[:80]!r}")
-                break
-            return r
-        last = last or RuntimeError("too many redirects")
+            break
+        except Exception as e:
+            last = e
+            db.log("warn", f"open {type(e).__name__} {redact(cur)}")
+            break
+        if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("location"):
+            nxt = urljoin(cur, r.headers["location"])
+            aligned = align_url(nxt, origin_netloc)
+            db.log("info", f"redirect {r.status_code} {redact(cur)} → {redact(aligned)}")
+            await r.aclose()
+            referer = cur
+            cur = aligned
+            continue
+        if r.status_code == 503:
+            await r.aclose()
+            last = httpx.HTTPStatusError(f"503 {redact(cur)}", request=req, response=r)
+            db.log(
+                "warn",
+                "open 503 on Silk Surfer /stream — login already in use (TV/DVarr) "
+                f"or CDN not ready. Retrying {redact(cur)}",
+            )
+            if stop:
+                await _wait(stop, 6)
+            else:
+                await asyncio.sleep(6)
+            # Fresh token: go back to the Xtream live URL rather than reusing a spent /stream query.
+            if "/stream" in urlparse(cur).path and urlparse(url).path.startswith("/live/"):
+                referer, cur = None, url
+            continue
+        if r.status_code >= 400:
+            snippet = b""
+            try:
+                snippet = (await r.aread())[:120]
+            except Exception:
+                pass
+            await r.aclose()
+            last = httpx.HTTPStatusError(f"{r.status_code} {redact(cur)}", request=req, response=r)
+            db.log("warn", f"open {r.status_code} {redact(cur)} {snippet[:80]!r}")
+            break
+        return r
     raise last or RuntimeError("open failed")
 
 
@@ -170,7 +208,9 @@ def _looks_hls(buf: bytes) -> bool:
     return t.startswith(b"#EXT")
 
 
-async def _hls_segments(client: httpx.AsyncClient, body: str, playlist_url: str, origin_netloc: str):
+async def _hls_segments(
+    client: httpx.AsyncClient, body: str, playlist_url: str, origin_netloc: str, stop: asyncio.Event,
+):
     base = playlist_url.rsplit("/", 1)[0] + "/"
     urls = []
     for line in body.splitlines():
@@ -179,7 +219,7 @@ async def _hls_segments(client: httpx.AsyncClient, body: str, playlist_url: str,
             continue
         urls.append(align_url(urljoin(base, line), origin_netloc))
     for u in urls:
-        r = await _open(client, u, origin_netloc)
+        r = await _open(client, u, origin_netloc, stop)
         data = await r.aread()
         await r.aclose()
         yield data
@@ -227,7 +267,7 @@ async def record_url(
                 resp = None
                 for cand in [working] + [c for c in candidates if c != working]:
                     try:
-                        resp = await _open(client, cand, origin)
+                        resp = await _open(client, cand, origin, stop)
                         if cand != working:
                             db.log("info", f"stream opened {redact(cand)}")
                             working = cand
@@ -251,7 +291,7 @@ async def record_url(
                             parts.append(chunk)
                         await resp.aclose()
                         text = b"".join(parts).decode("utf-8", "replace")
-                        async for seg in _hls_segments(client, text, str(resp.request.url), origin):
+                        async for seg in _hls_segments(client, text, str(resp.request.url), origin, stop):
                             if time.time() >= get_end() or stop.is_set():
                                 break
                             proc.stdin.write(seg)
