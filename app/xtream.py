@@ -23,13 +23,17 @@ def _base(s: Settings) -> str:
     return raw
 
 
+def _enc(s: str) -> str:
+    # Same as DVarr Uri.EscapeDataString: encode / and other reserved chars in user/pass.
+    return quote(s or "", safe="")
+
+
 def _api(s: Settings, extra: str = "") -> str:
-    u, p = quote(s.xtream_username), quote(s.xtream_password)
-    return f"{_base(s)}/player_api.php?username={u}&password={p}{extra}"
+    return f"{_base(s)}/player_api.php?username={_enc(s.xtream_username)}&password={_enc(s.xtream_password)}{extra}"
 
 
 def stream_url(s: Settings, stream_id: int, ext: str | None = None) -> str:
-    u, p = quote(s.xtream_username), quote(s.xtream_password)
+    u, p = _enc(s.xtream_username), _enc(s.xtream_password)
     if ext is None:
         ext = s.xtream_stream_ext or ""
     use = ext.lstrip(".").lower()
