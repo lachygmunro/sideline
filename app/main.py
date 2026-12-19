@@ -13,15 +13,17 @@ from pydantic import BaseModel, Field
 from app import db, scheduler, xtream
 from app.config import get_settings
 
-security = HTTPBasic()
+security = HTTPBasic(auto_error=False)
 settings = get_settings()
 
 
-def require_user(creds: HTTPBasicCredentials = Depends(security)) -> str:
+def require_user(creds: HTTPBasicCredentials | None = Depends(security)) -> str:
+    if creds is None:
+        raise HTTPException(status_code=401, detail="login required")
     u = secrets.compare_digest(creds.username, settings.auth_user)
     p = secrets.compare_digest(creds.password, settings.auth_pass)
     if not (u and p):
-        raise HTTPException(status_code=401, headers={"WWW-Authenticate": "Basic"})
+        raise HTTPException(status_code=401, detail="bad username or password")
     return creds.username
 
 
@@ -176,7 +178,9 @@ def del_follow(fid: int, _: str = Depends(require_user)):
 @app.post("/api/calendar/refresh")
 async def cal_refresh(_: str = Depends(require_user)):
     await scheduler.refresh_calendar(settings)
-    return {"ok": True}
+    rows = db.q("SELECT id FROM events")
+    err = db.q("SELECT msg FROM logs WHERE level = 'error' AND msg LIKE 'calendar%' ORDER BY id DESC LIMIT 1")
+    return {"ok": True, "events": len(rows), "error": err[0]["msg"] if err else None}
 
 
 @app.get("/api/upcoming")

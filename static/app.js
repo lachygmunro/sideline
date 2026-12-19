@@ -12,27 +12,57 @@ document.querySelectorAll("nav button").forEach((b) => {
   };
 });
 
+const loginEl = $("#login");
+const loginForm = $("#login-form");
+const loginErr = $("#login-err");
+let loginWait = null;
+
 function authHeader() {
   const raw = sessionStorage.getItem("sideline_auth");
   return raw ? { Authorization: "Basic " + raw } : {};
 }
 
 function askLogin() {
-  const u = prompt("Username") || "";
-  const p = prompt("Password") || "";
-  sessionStorage.setItem("sideline_auth", btoa(`${u}:${p}`));
+  loginErr.textContent = sessionStorage.getItem("sideline_auth")
+    ? "Wrong username or password."
+    : "";
+  loginEl.hidden = false;
+  loginForm.user.focus();
+  return new Promise((resolve) => {
+    loginWait = resolve;
+  });
 }
 
+loginForm.addEventListener("submit", (e) => {
+  e.preventDefault();
+  const u = loginForm.user.value.trim();
+  const p = loginForm.pass.value;
+  sessionStorage.setItem("sideline_auth", btoa(`${u}:${p}`));
+  loginEl.hidden = true;
+  if (loginWait) loginWait();
+  loginWait = null;
+});
+
 async function api(path, opt = {}) {
-  const headers = { ...(opt.headers || {}), ...authHeader() };
-  let r = await fetch(path, { ...opt, headers });
-  if (r.status === 401) {
-    askLogin();
-    r = await fetch(path, { ...opt, headers: { ...(opt.headers || {}), ...authHeader() } });
+  for (let i = 0; i < 3; i++) {
+    const headers = { ...(opt.headers || {}), ...authHeader() };
+    const r = await fetch(path, { ...opt, headers });
+    if (r.status === 401) {
+      await askLogin();
+      continue;
+    }
+    if (!r.ok) {
+      const text = await r.text();
+      let msg = text;
+      try {
+        const j = JSON.parse(text);
+        msg = j.detail || j.error || text;
+      } catch {}
+      throw new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
+    }
+    return r.json();
   }
-  if (r.status === 401) throw new Error("Unauthorized — check AUTH_USER / AUTH_PASS");
-  if (!r.ok) throw new Error(await r.text());
-  return r.json();
+  throw new Error("Sign-in failed — check AUTH_USER / AUTH_PASS in .env");
 }
 
 function when(ts) {
@@ -58,17 +88,28 @@ async function render() {
 }
 
 function drawUpcoming(rows) {
-  view.innerHTML = `<div class="row"><h2>Upcoming</h2>
-    <button class="primary" id="refresh">Refresh calendar</button></div>
-    <table><thead><tr><th>When</th><th>Event</th><th>Status</th><th>Channel</th></tr></thead>
+  const empty = !rows.length
+    ? `<p class="empty muted">No games in the calendar yet. Click <b>Refresh calendar</b>.
+       If it stays empty, open <b>Logs</b> — TheSportsDB key <code>3</code> is dead; use <code>123</code> or your premium key in <code>.env</code>.</p>`
+    : `<table><thead><tr><th>When</th><th>Event</th><th>Status</th><th>Channel</th></tr></thead>
     <tbody>${rows.map((r) => `<tr>
       <td>${when(r.start_utc)}</td>
       <td>${r.title}<div class="muted">${r.sport.toUpperCase()}</div></td>
       <td>${badge(r.status)}</td>
       <td>${r.channel_name || r.error || ""}</td>
     </tr>`).join("")}</tbody></table>`;
+  view.innerHTML = `<div class="row"><h2>Upcoming</h2>
+    <button class="primary" id="refresh">Refresh calendar</button></div>
+    <p id="calmsg" class="muted"></p>${empty}`;
   $("#refresh").onclick = async () => {
-    await api("/api/calendar/refresh", { method: "POST" });
+    $("#calmsg").textContent = "Refreshing…";
+    try {
+      const r = await api("/api/calendar/refresh", { method: "POST" });
+      if (r.error) $("#calmsg").textContent = r.error;
+    } catch (e) {
+      $("#calmsg").textContent = e.message;
+      return;
+    }
     render();
   };
 }

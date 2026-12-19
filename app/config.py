@@ -16,7 +16,7 @@ class Settings(BaseSettings):
     xtream_password: str = ""
     xtream_stream_ext: str = "ts"
 
-    tsdb_api_key: str = "3"
+    tsdb_api_key: str = "123"
 
     nba_pre_min: int = 10
     nba_post_min: int = 20
