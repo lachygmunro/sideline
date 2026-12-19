@@ -83,6 +83,11 @@ def _migrate(c: sqlite3.Connection) -> None:
         );
         """
     )
+    cols = {row[1] for row in c.execute("PRAGMA table_info(jobs)").fetchall()}
+    if "rec_end_utc" not in cols:
+        c.execute("ALTER TABLE jobs ADD COLUMN rec_end_utc INTEGER")
+    if "scheduled_end_utc" not in cols:
+        c.execute("ALTER TABLE jobs ADD COLUMN scheduled_end_utc INTEGER")
     c.commit()
 
 
@@ -99,6 +104,9 @@ KV_KEYS = (
     "ufc_post_min",
     "ufc_duration_min",
     "tz",
+    "auto_stop_enabled",
+    "auto_stop_early",
+    "auto_stop_cap_min",
 )
 
 

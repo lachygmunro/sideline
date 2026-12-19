@@ -154,3 +154,31 @@ def fetch_ufc(key: str, duration_min: int) -> list[dict]:
         for season in (str(year), str(year + 1), str(year - 1)):
             _collect(_v2_arrays(key, f"schedule/league/{UFC_LEAGUE}/{season}"), "ufc", dur, None, None, into)
     return sorted(into.values(), key=lambda e: e["start_utc"])
+
+
+def lookup_status(key: str, event_id: str) -> str | None:
+    try:
+        data = _get(key, f"lookupevent.php?id={event_id}")
+    except Exception:
+        return None
+    evs = data.get("events") or []
+    if not evs:
+        return None
+    ev = evs[0]
+    return (ev.get("strStatus") or ev.get("strProgress") or "").strip() or None
+
+
+def in_livescore(key: str, event_id: str, sport: str) -> bool:
+    if _is_test(key):
+        return False
+    names = ("basketball",) if sport == "nba" else ("fighting", "mma", "combat")
+    eid = str(event_id)
+    for name in names:
+        try:
+            rows = _v2_arrays(key, f"livescore/{name}")
+        except Exception:
+            continue
+        for row in rows:
+            if str(row.get("idEvent") or "") == eid:
+                return True
+    return False

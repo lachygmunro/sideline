@@ -209,6 +209,13 @@ function drawSettings(s) {
       <label class="field">Timezone
         <input name="tz" value="${esc(s.tz)}" />
       </label>
+      <h3>Smart auto-stop</h3>
+      <p class="muted">Near the end, Sideline checks TheSportsDB. If the game is still live it adds 15 minutes (overtime). It does not cut shorter than NBA/UFC length unless you opt in.</p>
+      <label class="field"><span><input type="checkbox" id="auto_stop_enabled" ${s.auto_stop_enabled ? "checked" : ""} /> Extend while still in play</span></label>
+      <label class="field"><span><input type="checkbox" id="auto_stop_early" ${s.auto_stop_early ? "checked" : ""} /> Stop early on a confirmed final</span></label>
+      <label class="field">Max extra minutes
+        <input type="number" name="auto_stop_cap_min" value="${s.auto_stop_cap_min}" />
+      </label>
       <p class="muted">Media path ${esc(s.media_dir)} (Docker volume). Web login stays in <code>.env</code>.</p>
       <p id="smsg"></p>
       <div class="row">
@@ -224,6 +231,8 @@ function drawSettings(s) {
       if (v === "" && (k === "xtream_password" || k === "tsdb_api_key")) continue;
       body[k] = k.endsWith("_min") ? Number(v) : v;
     }
+    body.auto_stop_enabled = $("#auto_stop_enabled").checked ? 1 : 0;
+    body.auto_stop_early = $("#auto_stop_early").checked ? 1 : 0;
     try {
       await api("/api/settings", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
       cats = [];

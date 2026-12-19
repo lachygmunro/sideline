@@ -4,7 +4,7 @@ import asyncio
 import time
 from pathlib import Path
 
-from app import capture, db, match, tsdb, xtream
+from app import autostop, capture, db, match, tsdb, xtream
 from app.config import Settings
 
 _stop: asyncio.Event | None = None
@@ -165,6 +165,10 @@ async def tick(settings: Settings) -> None:
             )
             dest = _dest(settings, j)
             url = xtream.stream_url(settings, sid)
+            db.execute(
+                "UPDATE jobs SET rec_end_utc=?, scheduled_end_utc=? WHERE id=?",
+                (end, end, j["id"]),
+            )
             dur = max(60, end - now)
             asyncio.create_task(capture.run_job(settings, j["id"], url, dest, dur))
 
@@ -179,6 +183,7 @@ async def loop(settings: Settings) -> None:
                 await refresh_calendar(settings)
                 last_cal = time.time()
             await tick(settings)
+            autostop.tick(settings)
         except Exception as e:
             db.log("error", f"scheduler: {e}")
         try:
