@@ -85,7 +85,10 @@ async function render() {
   try {
     if (tab === "upcoming") return drawUpcoming(await api("/api/upcoming"));
     if (tab === "follows") return drawFollows(await api("/api/follows"));
-    if (tab === "recordings") return drawRecs(await api("/api/recordings"));
+    if (tab === "recordings") {
+      const [rows, s] = await Promise.all([api("/api/recordings"), api("/api/settings")]);
+      return drawRecs(rows, s);
+    }
     if (tab === "settings") return drawSettings(await api("/api/settings"));
     if (tab === "logs") return drawLogs(await api("/api/logs"));
   } catch (e) {
@@ -158,13 +161,18 @@ function section(title, rows) {
   return parts.join("");
 }
 
-function drawRecs(rows) {
-  view.innerHTML = `<h2>Recordings</h2>
-    <table><thead><tr><th>When</th><th>Title</th><th>Status</th><th>File</th></tr></thead>
+function drawRecs(rows, s = {}) {
+  const where = `<p class="muted">On disk: the folder mounted as <code>${esc(s.media_dir || "/media")}</code>
+    (default on Windows: <code>C:\\Users\\Lachy\\sideline\\data\\media</code>).
+    Layout: <code>NBA\\Season 2026\\2026-12-21 Boston Celtics vs Detroit Pistons\\event.ts</code></p>`;
+  const body = !rows.length
+    ? `<p class="empty muted">Nothing captured yet. This list fills when a job is recording or finished — Upcoming is the queue, not the library.</p>`
+    : `<table><thead><tr><th>When</th><th>Title</th><th>Status</th><th>File</th></tr></thead>
     <tbody>${rows.map((r) => `<tr>
       <td>${when(r.start_utc)}</td><td>${r.title}</td><td>${badge(r.status)}</td>
-      <td class="muted">${r.path || r.error || ""}</td>
+      <td class="muted">${esc(r.path || r.error || "")}</td>
     </tr>`).join("")}</tbody></table>`;
+  view.innerHTML = `<h2>Recordings</h2>${where}${body}`;
 }
 
 function drawLogs(rows) {
