@@ -81,6 +81,11 @@ def _migrate(c: sqlite3.Connection) -> None:
             k TEXT PRIMARY KEY,
             v TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS epg_cache (
+            stream_id INTEGER PRIMARY KEY,
+            listings_json TEXT NOT NULL,
+            fetched_utc INTEGER NOT NULL
+        );
         """
     )
     cols = {row[1] for row in c.execute("PRAGMA table_info(jobs)").fetchall()}

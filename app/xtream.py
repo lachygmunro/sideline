@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import json
 import time
 from urllib.parse import quote, urlparse
 
@@ -99,3 +101,54 @@ def streams_in_category(s: Settings, category_id: str, force: bool = False) -> l
         (str(category_id), name, __import__("json").dumps(slim), now),
     )
     return slim
+
+
+def _b64(s: str | None) -> str:
+    if not s:
+        return ""
+    try:
+        return base64.b64decode(s).decode("utf-8", "replace").strip()
+    except Exception:
+        return s.strip()
+
+
+def short_epg(s: Settings, stream_id: int, limit: int = 6, ttl: int = 90 * 60) -> list[dict]:
+    now = int(time.time())
+    rows = db.q("SELECT listings_json, fetched_utc FROM epg_cache WHERE stream_id = ?", (stream_id,))
+    if rows and now - rows[0]["fetched_utc"] < ttl:
+        return db.loads(rows[0]["listings_json"], [])
+    with _client() as c:
+        r = c.get(_api(s, f"&action=get_short_epg&stream_id={int(stream_id)}&limit={int(limit)}"))
+        r.raise_for_status()
+        data = r.json()
+    listings = []
+    if isinstance(data, dict):
+        raw = data.get("epg_listings") or []
+        if isinstance(raw, list):
+            for x in raw:
+                start = x.get("start_timestamp")
+                stop = x.get("stop_timestamp")
+                try:
+                    start_i = int(start)
+                    stop_i = int(stop) if stop is not None else start_i + 3600
+                except (TypeError, ValueError):
+                    continue
+                listings.append({"title": _b64(x.get("title")), "start": start_i, "stop": stop_i})
+    db.execute(
+        "INSERT INTO epg_cache (stream_id, listings_json, fetched_utc) VALUES (?, ?, ?) "
+        "ON CONFLICT(stream_id) DO UPDATE SET listings_json=excluded.listings_json, fetched_utc=excluded.fetched_utc",
+        (stream_id, json.dumps(listings), now),
+    )
+    return listings
+
+
+def epg_title_at(s: Settings, stream_id: int, when_utc: int) -> str:
+    try:
+        listings = short_epg(s, stream_id)
+    except Exception:
+        return ""
+    for x in listings:
+        if x["start"] <= when_utc < x["stop"]:
+            return x["title"]
+    near = [x for x in listings if abs(x["start"] - when_utc) < 3 * 3600]
+    return near[0]["title"] if near else (listings[0]["title"] if listings else "")
