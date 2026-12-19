@@ -125,8 +125,27 @@ function drawUpcoming(rows) {
     : `${section("Next 2 weeks", soon)}${section("Later", later)}`;
   view.innerHTML = `<div class="row"><h2>Upcoming</h2>
     <button class="primary" id="refresh">Refresh</button></div>
-    <p class="muted">Games Sideline will try to record, soonest first. Status is about recording, not the score.</p>
+    <p class="muted">Record queue, soonest first. <b>Match preview</b> scores channel names without opening a live stream.</p>
     <p id="calmsg" class="muted"></p>${body}`;
+  view.querySelectorAll(".preview").forEach((btn) => {
+    btn.onclick = async () => {
+      const card = btn.closest(".event");
+      const out = card.querySelector(".preview-out");
+      out.textContent = "Scoring names…";
+      try {
+        const r = await api(`/api/upcoming/${encodeURIComponent(card.dataset.eid)}/match`);
+        if (!r.candidates.length) {
+          out.textContent = "No name matches in fallback groups. Preferred channels still try first at record time.";
+          return;
+        }
+        out.innerHTML = r.candidates.map((c) =>
+          `<div><span class="tag ${c.kind === "preferred" ? "ok" : "busy"}">${c.kind}</span> ${esc(c.name)} <span class="muted">${esc(c.why)}</span></div>`
+        ).join("");
+      } catch (e) {
+        out.textContent = e.message;
+      }
+    };
+  });
   $("#refresh").onclick = async () => {
     $("#calmsg").textContent = "Refreshing…";
     try {
@@ -152,19 +171,21 @@ function section(title, rows) {
     }
     const st = intent(r);
     const t = new Date(r.start_utc * 1000).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
-    parts.push(`<div class="card event">
+    parts.push(`<div class="card event" data-eid="${esc(r.id)}">
       <div class="when">${esc(t)}</div>
-      <div><b>${esc(r.title)}</b><div class="muted">${esc(r.sport.toUpperCase())}</div></div>
-      <div>${badge(r.status === "pending" ? "queued" : r.status)} <span class="muted">${esc(st.text)}</span></div>
+      <div><b>${esc(r.title)}</b><div><span class="tag ${esc(r.sport)}">${esc(r.sport)}</span></div></div>
+      <div class="meta">${badge(r.status === "pending" ? "queued" : r.status)}
+        <span class="muted">${esc(st.text)}</span>
+        <button type="button" class="ghost preview">Match preview</button></div>
+      <div class="preview-out muted"></div>
     </div>`);
   }
   return parts.join("");
 }
 
 function drawRecs(rows, s = {}) {
-  const where = `<p class="muted">On disk: the folder mounted as <code>${esc(s.media_dir || "/media")}</code>
-    (default on Windows: <code>C:\\Users\\Lachy\\sideline\\data\\media</code>).
-    Layout: <code>NBA\\Season 2026\\2026-12-21 Boston Celtics vs Detroit Pistons\\event.ts</code></p>`;
+  const where = `<p class="muted">Saved to <code>D:\\Media\\Sports</code> (container <code>${esc(s.media_dir || "/media")}</code>).
+    Example: <code>NBA\\Season 2026\\2026-12-21 Boston Celtics vs Detroit Pistons\\event.ts</code></p>`;
   const body = !rows.length
     ? `<p class="empty muted">Nothing captured yet. This list fills when a job is recording or finished — Upcoming is the queue, not the library.</p>`
     : `<table><thead><tr><th>When</th><th>Title</th><th>Status</th><th>File</th></tr></thead>
@@ -319,8 +340,8 @@ function followCard(f) {
         <button type="button" data-rmg="${esc(gid)}">×</button></span>`).join("")
     : `<span class="muted">If preferred channels are dead, Sideline scans these groups for both teams / UFC tokens.</span>`;
   return `<div class="card" data-id="${f.id}">
-    <div class="row"><b>${esc(f.team_name)}</b> <span class="tag">${esc(f.sport)}</span>
-      <button data-del="${f.id}">Remove follow</button></div>
+    <div class="row"><b>${esc(f.team_name)}</b> <span class="tag ${esc(f.sport)}">${esc(f.sport)}</span>
+      <button class="ghost danger" data-del="${f.id}">Remove follow</button></div>
     <h3>Preferred channels</h3>
     <div class="chips">${prefHtml}</div>
     <div class="row">

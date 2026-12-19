@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import time
+from datetime import datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from app import autostop, capture, db, match, tsdb, xtream
 from app.config import Settings
@@ -90,50 +92,90 @@ def _probe(settings: Settings, stream_id: int) -> bool:
     return False
 
 
-def pick_stream(settings: Settings, event: dict, follow: dict | None) -> tuple[int, str] | None:
-    preferred = db.loads(follow["preferred_json"], []) if follow else []
-    for p in preferred:
-        sid = int(p.get("stream_id") or 0)
-        if sid and _probe(settings, sid):
-            return sid, p.get("name") or str(sid)
-    groups = db.loads(follow["fallback_groups_json"], []) if follow else []
+def follow_for(event: dict) -> dict | None:
+    follows = _follows_for(event["sport"])
+    follow = follows[0] if follows else None
+    if event["sport"] == "nba":
+        for f in follows:
+            name = (f.get("team_name") or "").lower()
+            if name and name.split()[-1] in event["title"].lower():
+                return f
+    return follow
+
+
+def rank_candidates(settings: Settings, event: dict, follow: dict | None, use_epg: bool = True) -> list[dict]:
+    """Score preferred + fallback names (and optional EPG). Does not open a live stream."""
     title = event["title"]
     a, b = match.event_sides(title)
     start = int(event.get("start_utc") or 0)
+    out: list[dict] = []
+    preferred = db.loads(follow["preferred_json"], []) if follow else []
+    for i, p in enumerate(preferred):
+        out.append(
+            {
+                "kind": "preferred",
+                "rank": i + 1,
+                "stream_id": int(p.get("stream_id") or 0),
+                "name": p.get("name") or str(p.get("stream_id")),
+                "why": "preferred — tried first, no title match required",
+                "score": (2, 0, 0),
+            }
+        )
+    groups = db.loads(follow["fallback_groups_json"], []) if follow else []
     for gid in groups:
         try:
             streams = xtream.streams_in_category(settings, str(gid))
         except Exception as e:
             db.log("warn", f"group {gid}: {e}")
             continue
-        scored = []
-        epg_left = 30
+        epg_left = 30 if use_epg else 0
         for s in streams:
             name = s.get("name") or ""
             blob = name
             sc = match.score_blob(blob, title, event["sport"], a, b)
+            used_epg = False
             if sc[0] == 0 and epg_left > 0:
                 epg_left -= 1
                 extra = xtream.epg_title_at(settings, int(s["stream_id"]), start)
                 if extra:
                     blob = f"{name} {extra}"
                     sc = match.score_blob(blob, title, event["sport"], a, b)
+                    used_epg = True
             if sc[0] <= 0:
                 continue
-            scored.append((sc, s, blob))
-        scored.sort(key=lambda x: x[0], reverse=True)
-        for _, s, blob in scored:
-            sid = int(s["stream_id"])
-            if _probe(settings, sid):
-                db.log("info", f"matched {title} → {s.get('name')} ({blob[:80]})")
-                return sid, s.get("name") or str(sid)
+            out.append(
+                {
+                    "kind": "fallback",
+                    "rank": 0,
+                    "stream_id": int(s["stream_id"]),
+                    "name": name,
+                    "why": ("EPG: " if used_epg else "name: ") + blob[:120],
+                    "score": sc,
+                }
+            )
+    fb = [x for x in out if x["kind"] == "fallback"]
+    fb.sort(key=lambda x: x["score"], reverse=True)
+    for i, x in enumerate(fb):
+        x["rank"] = i + 1
+    return [x for x in out if x["kind"] == "preferred"] + fb
+
+
+def pick_stream(settings: Settings, event: dict, follow: dict | None) -> tuple[int, str] | None:
+    for c in rank_candidates(settings, event, follow, use_epg=True):
+        if c["stream_id"] and _probe(settings, c["stream_id"]):
+            db.log("info", f"matched {event['title']} → {c['name']} ({c['why'][:80]})")
+            return c["stream_id"], c["name"]
     return None
 
 
 def _dest(settings: Settings, event: dict) -> Path:
-    start = time.gmtime(event["start_utc"])
-    day = time.strftime("%Y-%m-%d", start)
-    season = str(start.tm_year)
+    try:
+        tz = ZoneInfo(settings.tz or "UTC")
+    except Exception:
+        tz = timezone.utc
+    start = datetime.fromtimestamp(event["start_utc"], tz=timezone.utc).astimezone(tz)
+    day = start.strftime("%Y-%m-%d")
+    season = str(start.year)
     sport = "NBA" if event["sport"] == "nba" else "UFC"
     safe = "".join(c if c.isalnum() or c in " -_" else " " for c in event["title"]).strip()
     folder = settings.media_dir / sport / f"Season {season}" / f"{day} {safe}"
@@ -160,14 +202,7 @@ async def tick(settings: Settings) -> None:
             db.execute("UPDATE jobs SET status=?, error=? WHERE id=?", ("missed", "window closed", j["id"]))
             continue
         if j["status"] == "pending" and start <= now <= end:
-            follows = _follows_for(j["sport"])
-            follow = follows[0] if follows else None
-            if j["sport"] == "nba":
-                for f in follows:
-                    name = (f.get("team_name") or "").lower()
-                    if name and name.split()[-1] in j["title"].lower():
-                        follow = f
-                        break
+            follow = follow_for(j)
             pick = pick_stream(settings, j, follow)
             if not pick:
                 db.execute(
