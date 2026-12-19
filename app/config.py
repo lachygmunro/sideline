@@ -1,3 +1,5 @@
+import base64
+import os
 from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -34,3 +36,24 @@ class Settings(BaseSettings):
 
 def get_settings() -> Settings:
     return Settings()
+
+
+def bundled_tsdb_key() -> str:
+    """Same fallback DVarr uses: DVARR_TSDB_API_KEY, then a base64 tsdb.key file."""
+    env = (os.environ.get("DVARR_TSDB_API_KEY") or "").strip()
+    if env:
+        return env
+    for p in (Path("/config/tsdb.key"), Path("/app/tsdb.key"), Path("tsdb.key")):
+        try:
+            raw = p.read_text().strip()
+        except OSError:
+            continue
+        if not raw:
+            continue
+        try:
+            decoded = base64.b64decode(raw, validate=False).decode("utf-8").strip()
+            if decoded:
+                return decoded
+        except Exception:
+            return raw
+    return ""
