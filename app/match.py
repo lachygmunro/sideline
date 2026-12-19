@@ -109,14 +109,20 @@ def score_blob(blob: str, event_title: str, sport: str, side_a: set[str], side_b
 
 
 def ufc_match(prog: str | None, event_title: str) -> bool:
-    """UFC cards: overlap on distinctive tokens (ufc + number, or two fighter surnames)."""
+    """UFC: 'UFC' + event number, or both fighter surnames. Never match on vs/fight/night alone."""
     ev = tokens(event_title)
     t = tokens(prog)
     if not ev or not t:
         return False
-    skip = {"ufc", "fight", "night", "ppv", "prelims", "preliminary", "early", "main", "card", "live"}
-    distinctive = {x for x in ev if x not in skip and (not x.isdigit() or len(x) >= 3)}
-    if distinctive & t:
+    other = {"one", "gfl", "bellator", "pfl", "boxing", "fury", "joshua", "glory"}
+    if other & t and "ufc" not in t:
+        return False
+    skip = _UFC_SKIP | {"event", "et", "utc", "pm", "am", "prelim", "pie", "per", "view"}
+    names = {x for x in ev if x not in skip and not x.isdigit()}
+    nums = {x for x in ev if x.isdigit() and len(x) >= 3}
+    overlap = names & t
+    if len(overlap) >= 2:
         return True
-    nums = {x for x in ev if x.isdigit()}
-    return bool(nums & t) and "ufc" in t
+    if nums & t and "ufc" in t:
+        return True
+    return "ufc" in t and bool(overlap)
