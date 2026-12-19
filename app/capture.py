@@ -119,6 +119,21 @@ def to_http(url: str) -> str:
     return urlunparse(("http", netloc, u.path, u.params, u.query, u.fragment))
 
 
+def next_cdn_url(cur: str, location: str, panel_host: str) -> str | None:
+    """Follow live→stream on the Location host over HTTP. Do not bounce /stream back to the panel."""
+    raw = urljoin(cur, location)
+    cur_p, raw_p = urlparse(cur), urlparse(raw)
+    if "/live/" in cur_p.path and "/stream" in (raw_p.path or ""):
+        return to_http(raw)
+    if (
+        cur_p.scheme == "http"
+        and raw_p.scheme == "https"
+        and "/stream" in (cur_p.path or "")
+    ):
+        return None
+    return raw
+
+
 def _hop_headers() -> dict[str, str]:
     # DVarr preview client sends only a player UA (VLC). Extra Origin/Referer/identity
     # encodings made Silk Surfer /stream answer 503.
@@ -211,14 +226,29 @@ def _panel_ip(host: str, port: int = 443) -> str:
     return infos[0][4][0]
 
 
-async def _cffi_get(session, url: str):
+def _pin_dns(session, host: str, ip: str) -> None:
+    from curl_cffi import CurlOpt
+
+    if host and ip:
+        session.curl_options = {
+            CurlOpt.RESOLVE: [f"{host}:80:{ip}", f"{host}:443:{ip}"],
+        }
+    else:
+        session.curl_options = {}
+
+
+async def _cffi_get(session, url: str, referer: str | None = None):
     from curl_cffi import CurlHttpVersion
 
+    headers = dict(_hop_headers())
+    if referer:
+        headers["Referer"] = referer
     db.log("info", f"cffi GET {redact(url)}")
     return await session.get(
         url,
         allow_redirects=False,
         stream=True,
+        headers=headers,
         http_version=CurlHttpVersion.V1_1,
     )
 
@@ -230,7 +260,7 @@ async def _cffi_loop(
     get_end: Callable[[], int],
     stop: asyncio.Event,
 ) -> bool:
-    """Chrome TLS; 302 Location host rewritten to the panel like DVarr (sanc-N is NXDOMAIN)."""
+    """Chrome TLS on /live; /stream stays on Location host over HTTP (token + Host are sanc-N)."""
     try:
         from curl_cffi.requests import AsyncSession
     except ImportError:
@@ -272,15 +302,21 @@ async def _cffi_loop(
                 for _ in range(10):
                     if stop.is_set() or time.time() >= get_end():
                         break
-                    resp = await _cffi_get(s, cur)
+                    referer = cur0 if "/stream" in (urlparse(cur).path or "") else None
+                    host = urlparse(cur).hostname or ""
+                    if host.lower() != funnel.lower():
+                        _pin_dns(s, host, funnel_ip)
+                    else:
+                        _pin_dns(s, "", "")
+                    resp = await _cffi_get(s, cur, referer=referer)
                     code = resp.status_code
                     loc = resp.headers.get("location") or resp.headers.get("Location")
                     if code in (301, 302, 303, 307, 308) and loc:
+                        nxt = next_cdn_url(cur, loc, funnel)
                         raw = urljoin(cur, loc)
-                        aligned = align_url(raw, origin_netloc)
                         db.log(
                             "info",
-                            f"cffi redirect {code} {redact(cur)} → {redact(aligned)} "
+                            f"cffi redirect {code} {redact(cur)} → {redact(nxt or raw)} "
                             f"(location host {urlparse(raw).hostname})",
                         )
                         try:
@@ -291,15 +327,10 @@ async def _cffi_loop(
                             await resp.aclose()
                         except Exception:
                             pass
-                        cur = aligned
-                        continue
-                    if code in (502, 503) and cur.startswith("https://"):
-                        db.log("warn", f"cffi {code} {redact(cur)}; retry HTTP")
-                        try:
-                            await resp.aclose()
-                        except Exception:
-                            pass
-                        cur = to_http(cur)
+                        if nxt is None:
+                            db.log("warn", "cffi stop: http /stream upgraded to https")
+                            break
+                        cur = nxt
                         continue
                     if code == 503 or code >= 400:
                         snippet = b""
@@ -312,8 +343,6 @@ async def _cffi_loop(
                         except Exception:
                             pass
                         db.log("warn", f"cffi {code} {redact(cur)} {snippet[:80]!r}")
-                        if "/stream" in urlparse(cur).path and urlparse(cur0).path.startswith("/live/"):
-                            cur = cur0
                         break
                     aiter = getattr(resp, "aiter_content", None) or getattr(resp, "aiter_bytes", None)
                     if aiter is None:

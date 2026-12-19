@@ -1,6 +1,6 @@
 import unittest
 
-from app.capture import align_url, redact, to_http
+from app.capture import align_url, next_cdn_url, redact, to_http
 
 
 class AlignTests(unittest.TestCase):
@@ -20,6 +20,22 @@ class AlignTests(unittest.TestCase):
 
     def test_to_http(self):
         self.assertEqual(to_http("https://h.example/x"), "http://h.example/x")
+
+    def test_live_to_stream_uses_http_location_host(self):
+        nxt = next_cdn_url(
+            "https://761.example.com/live/u/p/1.ts",
+            "https://sanc-12.example.com/stream?t=1",
+            "761.example.com",
+        )
+        self.assertEqual(nxt, "http://sanc-12.example.com/stream?t=1")
+
+    def test_refuses_http_stream_bounce_to_panel_https(self):
+        nxt = next_cdn_url(
+            "http://sanc-12.example.com/stream?t=1",
+            "https://761.example.com/stream?t=1",
+            "761.example.com",
+        )
+        self.assertIsNone(nxt)
 
 
 if __name__ == "__main__":
