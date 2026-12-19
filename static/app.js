@@ -112,7 +112,7 @@ function intent(r) {
   if (r.status === "recording") return { cls: "busy", text: "Recording now" };
   if (r.status === "queued") return { cls: "busy", text: "Starting…" };
   if (r.channel_name) return { cls: "ok", text: `Will use ${r.channel_name}` };
-  return { cls: "ok", text: "Queued — preferred channel, then fallback groups" };
+  return { cls: "ok", text: "Preferred, then fallback groups" };
 }
 
 function drawUpcoming(rows) {
@@ -173,9 +173,10 @@ function section(title, rows) {
     const t = new Date(r.start_utc * 1000).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
     parts.push(`<div class="card event" data-eid="${esc(r.id)}">
       <div class="when">${esc(t)}</div>
-      <div><b>${esc(r.title)}</b><div><span class="tag ${esc(r.sport)}">${esc(r.sport)}</span></div></div>
+      <div class="title"><b>${esc(r.title)}</b>
+        <div class="hint"><span class="tag ${esc(r.sport)}">${esc(r.sport)}</span>
+        <span class="muted">${esc(st.text)}</span></div></div>
       <div class="meta">${badge(r.status === "pending" ? "queued" : r.status)}
-        <span class="muted">${esc(st.text)}</span>
         <button type="button" class="ghost preview">Match preview</button></div>
       <div class="preview-out muted"></div>
     </div>`);
