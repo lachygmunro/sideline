@@ -86,8 +86,12 @@ async function render() {
     if (tab === "upcoming") return drawUpcoming(await api("/api/upcoming"));
     if (tab === "follows") return drawFollows(await api("/api/follows"));
     if (tab === "recordings") {
-      const [rows, s] = await Promise.all([api("/api/recordings"), api("/api/settings")]);
-      return drawRecs(rows, s);
+      const [rows, s, cats] = await Promise.all([
+        api("/api/recordings"),
+        api("/api/settings"),
+        api("/api/xtream/categories").catch(() => []),
+      ]);
+      return drawRecs(rows, s, cats);
     }
     if (tab === "settings") return drawSettings(await api("/api/settings"));
     if (tab === "logs") return drawLogs(await api("/api/logs"));
@@ -184,9 +188,38 @@ function section(title, rows) {
   return parts.join("");
 }
 
-function drawRecs(rows, s = {}) {
+function drawRecs(rows, s = {}, cats = []) {
   const where = `<p class="muted page-lead">Saved to <code>D:\\Media\\Sports</code> (container <code>${esc(s.media_dir || "/media")}</code>).
     Example: <code>NBA\\Season 2026\\2026-12-21 Boston Celtics vs Detroit Pistons\\event.ts</code></p>`;
+  const nflGroup = cats.find((c) => /sports\s*\|\s*nfl/i.test(c.name))
+    || cats.find((c) => /nfl/i.test(c.name) && /sport/i.test(c.name))
+    || cats.find((c) => /nfl/i.test(c.name));
+  const gopts = cats.map((c) =>
+    `<option value="${esc(c.id)}" ${nflGroup && c.id === nflGroup.id ? "selected" : ""}>${esc(c.name)}</option>`
+  ).join("");
+  const test = `<div class="card">
+    <h3>Test capture</h3>
+    <p class="muted">Uses the same pipe as a scheduled game. Default is 5 minutes on NFL Network so you can confirm a file lands without holding the slot.</p>
+    <div class="row">
+      <label class="field">Group
+        <select id="tgroup">${gopts || "<option value=''>Load Xtream in Settings first</option>"}</select>
+      </label>
+      <label class="field">Channel
+        <select id="tchan"><option value="">List channels…</option></select>
+      </label>
+      <label class="field">Minutes
+        <input id="tmins" type="number" min="1" max="20" value="5" />
+      </label>
+    </div>
+    <label class="field">Title
+      <input id="ttitle" value="Buffalo Bills at Green Bay Packers" />
+    </label>
+    <div class="row">
+      <button class="primary" type="button" id="tgo">Record now</button>
+      <button type="button" id="tload">List channels</button>
+    </div>
+    <p id="tmsg" class="muted"></p>
+  </div>`;
   const body = !rows.length
     ? `<p class="empty muted">Nothing captured yet. This list fills when a job is recording or finished — Upcoming is the queue, not the library.</p>`
     : `<table><thead><tr><th>When</th><th>Title</th><th>Status</th><th>File</th></tr></thead>
@@ -194,7 +227,54 @@ function drawRecs(rows, s = {}) {
       <td>${when(r.start_utc)}</td><td>${r.title}</td><td>${badge(r.status)}</td>
       <td class="muted">${esc(r.path || r.error || "")}</td>
     </tr>`).join("")}</tbody></table>`;
-  view.innerHTML = `<div class="page-head"><h2>Recordings</h2></div>${where}${body}`;
+  view.innerHTML = `<div class="page-head"><h2>Recordings</h2></div>${where}${test}${body}`;
+  const pickNflNet = (streams) => {
+    const box = $("#tchan");
+    box.innerHTML = streams.map((x) =>
+      `<option value="${x.stream_id}">${esc(x.name)}</option>`
+    ).join("") || `<option value="">No channels</option>`;
+    const hit = streams.find((x) => /^nfl network$/i.test(x.name || ""))
+      || streams.find((x) => /nfl network/i.test(x.name || ""));
+    if (hit) box.value = String(hit.stream_id);
+  };
+  const loadChans = async () => {
+    const gid = $("#tgroup").value;
+    if (!gid) return;
+    $("#tmsg").textContent = "Loading channels…";
+    try {
+      pickNflNet(await api(`/api/xtream/categories/${encodeURIComponent(gid)}/streams`));
+      $("#tmsg").textContent = "";
+    } catch (e) {
+      $("#tmsg").innerHTML = `<span class="err">${esc(e.message)}</span>`;
+    }
+  };
+  $("#tload").onclick = loadChans;
+  $("#tgroup").onchange = loadChans;
+  if ($("#tgroup").value) loadChans();
+  $("#tgo").onclick = async () => {
+    const sid = Number($("#tchan").value);
+    const name = $("#tchan").selectedOptions[0]?.textContent || "NFL Network";
+    $("#tmsg").textContent = "Starting…";
+    try {
+      const r = await api("/api/record-now", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: $("#ttitle").value,
+          duration_min: Number($("#tmins").value) || 5,
+          sport: "nfl",
+          stream_id: sid || null,
+          category_id: $("#tgroup").value || null,
+          group_name: $("#tgroup").selectedOptions[0]?.textContent || "Sports | NFL",
+          channel_name: name,
+        }),
+      });
+      $("#tmsg").innerHTML = `<span class="ok">Recording ${esc(r.channel_name)} for ${r.minutes} min → ${esc(r.path)}</span>`;
+      setTimeout(render, 2500);
+    } catch (e) {
+      $("#tmsg").innerHTML = `<span class="err">${esc(e.message)}</span>`;
+    }
+  };
 }
 
 function drawLogs(rows) {
