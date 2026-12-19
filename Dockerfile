@@ -1,7 +1,7 @@
 FROM python:3.12-slim-bookworm
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates wget xz-utils tzdata \
+    && apt-get install -y --no-install-recommends ca-certificates wget curl xz-utils tzdata \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /opt/ffmpeg \
     && wget -qO /tmp/ffmpeg.tar.xz "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-linux64-gpl-8.1.tar.xz" \

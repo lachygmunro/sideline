@@ -203,6 +203,91 @@ async def _open(
     raise last or RuntimeError("open failed")
 
 
+def _connect_to_args(origin_netloc: str) -> list[str]:
+    o = urlparse("http://" + origin_netloc)
+    host = o.hostname
+    if not host:
+        return []
+    https = str(o.port or 443)
+    http = str(o.port or 80)
+    return [
+        "--connect-to", f"*:443:{host}:{https}",
+        "--connect-to", f"*:80:{host}:{http}",
+    ]
+
+
+async def _curl_loop(
+    url: str,
+    candidates: list[str],
+    origin_netloc: str,
+    ffmpeg_in,
+    get_end: Callable[[], int],
+    stop: asyncio.Event,
+) -> None:
+    curl = shutil.which("curl")
+    if not curl:
+        return
+    uas = [UA, "TiviMate/4.7.0 (Linux; Android 13)", "Lavf/60.16.100"]
+    i = 0
+    while time.time() < get_end() and not stop.is_set():
+        cand = candidates[i % len(candidates)]
+        ua = uas[i % len(uas)]
+        i += 1
+        cmd = [
+            curl, "-sS", "-L", "--http1.1", "-k", "--max-redirs", "10",
+            "-A", ua, "-H", "Accept: */*", "-H", "Accept-Encoding: identity",
+            "--connect-timeout", "15", "-N",
+            *(_connect_to_args(origin_netloc)),
+            cand,
+        ]
+        db.log("info", f"curl {redact(cand)} ua={ua.split('/')[0]}")
+        p = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        assert p.stdout
+
+        async def _kill():
+            await stop.wait()
+            if p.returncode is None:
+                p.kill()
+
+        killer = asyncio.create_task(_kill())
+        got = 0
+        try:
+            while time.time() < get_end() and not stop.is_set():
+                chunk = await asyncio.wait_for(p.stdout.read(64 * 1024), timeout=15)
+                if not chunk:
+                    break
+                head = chunk.lstrip()[:80]
+                if got == 0 and (head.startswith(b"{") or head.startswith(b"<html") or head.startswith(b"#EXT")):
+                    if head.startswith(b"#EXT"):
+                        db.log("warn", "curl got HLS playlist; httpx path handles HLS better")
+                    else:
+                        db.log("warn", f"curl non-video {head!r}")
+                    p.kill()
+                    break
+                got += len(chunk)
+                ffmpeg_in.write(chunk)
+                await ffmpeg_in.drain()
+        except TimeoutError:
+            db.log("warn", "curl read timeout")
+        except Exception as e:
+            db.log("warn", f"curl pipe {type(e).__name__}")
+        finally:
+            killer.cancel()
+            if p.returncode is None:
+                p.kill()
+            try:
+                _, err = await asyncio.wait_for(p.communicate(), timeout=3)
+            except Exception:
+                err = b""
+            if err:
+                db.log("warn", f"curl stderr {err[-240:].decode('utf-8', 'replace').strip()}")
+        if got:
+            db.log("info", f"curl wrote {got} bytes")
+        await _wait(stop, 4)
+
+
 def _looks_hls(buf: bytes) -> bool:
     t = buf.lstrip().lstrip(b"\xef\xbb\xbf")
     return t.startswith(b"#EXT")
@@ -261,57 +346,61 @@ async def record_url(
     headers = {"User-Agent": UA, "Accept": "*/*", "Referer": xtream._base(settings) + "/"}
     working = url
     try:
-        timeout = httpx.Timeout(connect=10.0, read=None, write=20.0, pool=10.0)
-        async with httpx.AsyncClient(timeout=timeout, headers=headers, verify=False, http2=False) as client:
-            while time.time() < get_end() and not stop.is_set():
-                resp = None
-                for cand in [working] + [c for c in candidates if c != working]:
+        if shutil.which("curl"):
+            db.log("info", f"capture via curl -L {redact(working)}")
+            await _curl_loop(working, candidates, origin, proc.stdin, get_end, stop)
+        else:
+            timeout = httpx.Timeout(connect=10.0, read=None, write=20.0, pool=10.0)
+            async with httpx.AsyncClient(timeout=timeout, headers=headers, verify=False, http2=False) as client:
+                while time.time() < get_end() and not stop.is_set():
+                    resp = None
+                    for cand in [working] + [c for c in candidates if c != working]:
+                        try:
+                            resp = await _open(client, cand, origin, stop)
+                            if cand != working:
+                                db.log("info", f"stream opened {redact(cand)}")
+                                working = cand
+                            break
+                        except Exception as e:
+                            db.log("warn", f"open failed: {e}")
+                            continue
+                    if resp is None:
+                        await _wait(stop, 2)
+                        continue
+                    chunks = resp.aiter_bytes()
                     try:
-                        resp = await _open(client, cand, origin, stop)
-                        if cand != working:
-                            db.log("info", f"stream opened {redact(cand)}")
-                            working = cand
-                        break
+                        first = await anext(chunks, b"")
+                        if not first:
+                            await resp.aclose()
+                            await _wait(stop, 1)
+                            continue
+                        if _looks_hls(first[:64]):
+                            parts = [first]
+                            async for chunk in chunks:
+                                parts.append(chunk)
+                            await resp.aclose()
+                            text = b"".join(parts).decode("utf-8", "replace")
+                            async for seg in _hls_segments(client, text, str(resp.request.url), origin, stop):
+                                if time.time() >= get_end() or stop.is_set():
+                                    break
+                                proc.stdin.write(seg)
+                                await proc.stdin.drain()
+                        else:
+                            proc.stdin.write(first)
+                            await proc.stdin.drain()
+                            async for chunk in chunks:
+                                if time.time() >= get_end() or stop.is_set():
+                                    break
+                                proc.stdin.write(chunk)
+                                await proc.stdin.drain()
+                            await resp.aclose()
                     except Exception as e:
-                        db.log("warn", f"open failed: {e}")
-                        continue
-                if resp is None:
-                    await _wait(stop, 2)
-                    continue
-                chunks = resp.aiter_bytes()
-                try:
-                    first = await anext(chunks, b"")
-                    if not first:
-                        await resp.aclose()
-                        await _wait(stop, 1)
-                        continue
-                    if _looks_hls(first[:64]):
-                        parts = [first]
-                        async for chunk in chunks:
-                            parts.append(chunk)
-                        await resp.aclose()
-                        text = b"".join(parts).decode("utf-8", "replace")
-                        async for seg in _hls_segments(client, text, str(resp.request.url), origin, stop):
-                            if time.time() >= get_end() or stop.is_set():
-                                break
-                            proc.stdin.write(seg)
-                            await proc.stdin.drain()
-                    else:
-                        proc.stdin.write(first)
-                        await proc.stdin.drain()
-                        async for chunk in chunks:
-                            if time.time() >= get_end() or stop.is_set():
-                                break
-                            proc.stdin.write(chunk)
-                            await proc.stdin.drain()
-                        await resp.aclose()
-                except Exception as e:
-                    db.log("warn", f"pipe stalled: {type(e).__name__}; relaunching")
-                    try:
-                        await resp.aclose()
-                    except Exception:
-                        pass
-                    await _wait(stop, 2)
+                        db.log("warn", f"pipe stalled: {type(e).__name__}; relaunching")
+                        try:
+                            await resp.aclose()
+                        except Exception:
+                            pass
+                        await _wait(stop, 2)
     except asyncio.CancelledError:
         stop.set()
     finally:
