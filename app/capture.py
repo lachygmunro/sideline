@@ -118,21 +118,10 @@ def to_http(url: str) -> str:
     return urlunparse(("http", netloc, u.path, u.params, u.query, u.fragment))
 
 
-def _hop_headers(url: str, referer: str | None) -> dict[str, str]:
-    u = urlparse(url)
-    origin = f"{u.scheme}://{u.netloc}"
-    h = {
-        "User-Agent": UA,
-        "Accept": "*/*",
-        "Accept-Language": "en-US,en;q=0.9",
-        "Accept-Encoding": "identity",
-        "Connection": "keep-alive",
-        "Icy-MetaData": "1",
-        "Origin": origin,
-    }
-    if referer:
-        h["Referer"] = referer
-    return h
+def _hop_headers() -> dict[str, str]:
+    # DVarr preview client sends only a player UA (VLC). Extra Origin/Referer/identity
+    # encodings made Silk Surfer /stream answer 503.
+    return {"User-Agent": UA}
 
 
 async def _open(
@@ -141,6 +130,8 @@ async def _open(
     origin_netloc: str,
     stop: asyncio.Event | None = None,
 ) -> httpx.Response:
+    # DVarr pins CDN 302s to the FIRST request host, not a separately stored panel host.
+    origin_netloc = urlparse(url).netloc or origin_netloc
     url = align_url(url, origin_netloc)
     last: Exception | None = None
     cur = url
@@ -148,7 +139,7 @@ async def _open(
     for _ in range(16):
         if stop and stop.is_set():
             raise RuntimeError("stopped by user")
-        req = client.build_request("GET", cur, headers=_hop_headers(cur, referer))
+        req = client.build_request("GET", cur, headers=_hop_headers())
         try:
             r = await asyncio.wait_for(
                 client.send(req, stream=True, follow_redirects=False),
@@ -343,64 +334,59 @@ async def record_url(
     candidates = xtream.stream_url_candidates(settings, sid) if sid else [url]
     if url not in candidates:
         candidates = [url] + candidates
-    headers = {"User-Agent": UA, "Accept": "*/*", "Referer": xtream._base(settings) + "/"}
     working = url
     try:
-        if shutil.which("curl"):
-            db.log("info", f"capture via curl -L {redact(working)}")
-            await _curl_loop(working, candidates, origin, proc.stdin, get_end, stop)
-        else:
-            timeout = httpx.Timeout(connect=10.0, read=None, write=20.0, pool=10.0)
-            async with httpx.AsyncClient(timeout=timeout, headers=headers, verify=False, http2=False) as client:
-                while time.time() < get_end() and not stop.is_set():
-                    resp = None
-                    for cand in [working] + [c for c in candidates if c != working]:
-                        try:
-                            resp = await _open(client, cand, origin, stop)
-                            if cand != working:
-                                db.log("info", f"stream opened {redact(cand)}")
-                                working = cand
-                            break
-                        except Exception as e:
-                            db.log("warn", f"open failed: {e}")
-                            continue
-                    if resp is None:
-                        await _wait(stop, 2)
-                        continue
-                    chunks = resp.aiter_bytes()
+        timeout = httpx.Timeout(connect=10.0, read=None, write=20.0, pool=10.0)
+        async with httpx.AsyncClient(timeout=timeout, headers=_hop_headers(), verify=False, http2=False) as client:
+            while time.time() < get_end() and not stop.is_set():
+                resp = None
+                for cand in [working] + [c for c in candidates if c != working]:
                     try:
-                        first = await anext(chunks, b"")
-                        if not first:
-                            await resp.aclose()
-                            await _wait(stop, 1)
-                            continue
-                        if _looks_hls(first[:64]):
-                            parts = [first]
-                            async for chunk in chunks:
-                                parts.append(chunk)
-                            await resp.aclose()
-                            text = b"".join(parts).decode("utf-8", "replace")
-                            async for seg in _hls_segments(client, text, str(resp.request.url), origin, stop):
-                                if time.time() >= get_end() or stop.is_set():
-                                    break
-                                proc.stdin.write(seg)
-                                await proc.stdin.drain()
-                        else:
-                            proc.stdin.write(first)
-                            await proc.stdin.drain()
-                            async for chunk in chunks:
-                                if time.time() >= get_end() or stop.is_set():
-                                    break
-                                proc.stdin.write(chunk)
-                                await proc.stdin.drain()
-                            await resp.aclose()
+                        resp = await _open(client, cand, origin, stop)
+                        if cand != working:
+                            db.log("info", f"stream opened {redact(cand)}")
+                            working = cand
+                        break
                     except Exception as e:
-                        db.log("warn", f"pipe stalled: {type(e).__name__}; relaunching")
-                        try:
-                            await resp.aclose()
-                        except Exception:
-                            pass
-                        await _wait(stop, 2)
+                        db.log("warn", f"open failed: {e}")
+                        continue
+                if resp is None:
+                    await _wait(stop, 2)
+                    continue
+                chunks = resp.aiter_bytes()
+                try:
+                    first = await anext(chunks, b"")
+                    if not first:
+                        await resp.aclose()
+                        await _wait(stop, 1)
+                        continue
+                    if _looks_hls(first[:64]):
+                        parts = [first]
+                        async for chunk in chunks:
+                            parts.append(chunk)
+                        await resp.aclose()
+                        text = b"".join(parts).decode("utf-8", "replace")
+                        async for seg in _hls_segments(client, text, str(resp.request.url), origin, stop):
+                            if time.time() >= get_end() or stop.is_set():
+                                break
+                            proc.stdin.write(seg)
+                            await proc.stdin.drain()
+                    else:
+                        proc.stdin.write(first)
+                        await proc.stdin.drain()
+                        async for chunk in chunks:
+                            if time.time() >= get_end() or stop.is_set():
+                                break
+                            proc.stdin.write(chunk)
+                            await proc.stdin.drain()
+                        await resp.aclose()
+                except Exception as e:
+                    db.log("warn", f"pipe stalled: {type(e).__name__}; relaunching")
+                    try:
+                        await resp.aclose()
+                    except Exception:
+                        pass
+                    await _wait(stop, 2)
     except asyncio.CancelledError:
         stop.set()
     finally:
