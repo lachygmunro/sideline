@@ -211,21 +211,35 @@ def _panel_ip(host: str, port: int = 443) -> str:
     return infos[0][4][0]
 
 
-async def _cffi_get(session, url: str, funnel_host: str, funnel_ip: str):
-    from curl_cffi import CurlOpt
+def _tls_target(url: str, funnel_host: str) -> tuple[str, dict[str, str]]:
+    """SNI/TCP use 761 (real cert). HTTP Host stays the Location host (sanc-N)."""
+    u = urlparse(url)
+    loc = u.hostname or ""
+    headers = dict(_hop_headers())
+    if funnel_host and loc and loc.lower() != funnel_host.lower():
+        netloc = f"{funnel_host}:{u.port}" if u.port else funnel_host
+        tls = urlunparse((u.scheme, netloc, u.path, u.params, u.query, u.fragment))
+        headers["Host"] = loc
+        return tls, headers
+    return url, headers
 
-    host = urlparse(url).hostname or ""
-    if funnel_ip and host:
-        # AsyncSession.request() has no curl_options=; it uses session.curl_options.
-        session.curl_options = {
-            CurlOpt.RESOLVE: [
-                f"{host}:443:{funnel_ip}",
-                f"{host}:80:{funnel_ip}",
-            ],
-        }
-        if host.lower() != (funnel_host or "").lower():
-            db.log("info", f"cffi GET {redact(url)} via {funnel_ip}")
-    return await session.get(url, allow_redirects=False, stream=True)
+
+async def _cffi_get(session, url: str, funnel_host: str, funnel_ip: str):
+    from curl_cffi import CurlHttpVersion
+
+    tls_url, headers = _tls_target(url, funnel_host)
+    loc = urlparse(url).hostname or ""
+    sni = urlparse(tls_url).hostname or ""
+    if loc and sni and loc.lower() != sni.lower():
+        db.log("info", f"cffi GET {redact(tls_url)} Host {loc} SNI {sni} ({funnel_ip or 'dns'})")
+    session.curl_options = {}
+    return await session.get(
+        tls_url,
+        allow_redirects=False,
+        stream=True,
+        headers=headers,
+        http_version=CurlHttpVersion.V1_1,
+    )
 
 
 async def _cffi_loop(
@@ -235,7 +249,7 @@ async def _cffi_loop(
     get_end: Callable[[], int],
     stop: asyncio.Event,
 ) -> bool:
-    """Chrome TLS like a browser; TCP to 761; Host/SNI from Location (sanc-12). OpenSSL curl is rejected."""
+    """Chrome TLS to the panel host (SNI 761); Host header from Location (sanc-N)."""
     try:
         from curl_cffi.requests import AsyncSession
     except ImportError:
@@ -253,8 +267,15 @@ async def _cffi_loop(
     session = None
     for name in ("chrome131", "chrome124", "chrome120", "chrome"):
         try:
+            from curl_cffi import CurlHttpVersion
+
             session = AsyncSession(
-                impersonate=name, verify=False, headers=_hop_headers(), curl_options={},
+                impersonate=name,
+                verify=False,
+                headers=_hop_headers(),
+                curl_options={},
+                http_version=CurlHttpVersion.V1_1,
+                default_headers=False,
             )
             db.log("info", f"cffi impersonate {name}")
             break
