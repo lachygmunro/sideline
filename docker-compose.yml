@@ -1,0 +1,17 @@
+services:
+  sideline:
+    build: .
+    image: sideline:latest
+    container_name: Sideline
+    restart: unless-stopped
+    ports:
+      - "1876:1876"
+    env_file:
+      - .env
+    environment:
+      - TZ=${TZ:-UTC}
+      - CONFIG_DIR=/config
+      - MEDIA_DIR=/media
+    volumes:
+      - ./data/config:/config
+      - ./data/media:/media
