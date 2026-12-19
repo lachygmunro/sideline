@@ -12,6 +12,7 @@ services:
       - TZ=${TZ:-UTC}
       - CONFIG_DIR=/config
       - MEDIA_DIR=/media
+      - DVARR_TSDB_API_KEY=${DVARR_TSDB_API_KEY:-}
     volumes:
       - ./data/config:/config
       - ./data/media:/media

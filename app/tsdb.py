@@ -15,9 +15,14 @@ UA = "Mozilla/5.0 Sideline/1.0"
 
 def _key(raw: str | None) -> str:
     k = (raw or "").strip()
-    if not k or k == "3":
-        return "123"
-    return k
+    if k and k not in ("3", "123"):
+        return k
+    from app.config import bundled_tsdb_key
+
+    bundled = bundled_tsdb_key()
+    if bundled:
+        return bundled
+    return k or "123"
 
 
 def _is_test(key: str) -> bool:
