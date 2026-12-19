@@ -17,6 +17,35 @@ from app.config import Settings
 
 UA = xtream.UA
 _slot = asyncio.Lock()
+_stops: dict[int, asyncio.Event] = {}
+
+
+async def _wait(stop: asyncio.Event, seconds: float) -> None:
+    try:
+        await asyncio.wait_for(stop.wait(), timeout=seconds)
+    except TimeoutError:
+        pass
+
+
+def request_stop(job_id: int) -> dict:
+    rows = db.q("SELECT id, status FROM jobs WHERE id = ?", (job_id,))
+    if not rows:
+        raise RuntimeError("job not found")
+    st = rows[0]["status"]
+    if st not in ("recording", "queued", "pending"):
+        raise RuntimeError(f"job is {st}, not recording")
+    now = int(time.time())
+    db.execute("UPDATE jobs SET rec_end_utc=? WHERE id=?", (now, job_id))
+    ev = _stops.get(job_id)
+    if ev:
+        ev.set()
+    if st in ("queued", "pending") and job_id not in _stops:
+        db.execute(
+            "UPDATE jobs SET status=?, error=?, ended_utc=? WHERE id=?",
+            ("stopped", "stopped by user", now, job_id),
+        )
+    db.log("info", f"job {job_id} stop requested")
+    return {"ok": True, "job_id": job_id}
 
 
 def redact(url: str) -> str:
@@ -176,14 +205,14 @@ async def record_url(
                         db.log("warn", f"open failed: {e}")
                         continue
                 if resp is None:
-                    await asyncio.sleep(2)
+                    await _wait(stop, 2)
                     continue
                 chunks = resp.aiter_bytes()
                 try:
                     first = await anext(chunks, b"")
                     if not first:
                         await resp.aclose()
-                        await asyncio.sleep(1)
+                        await _wait(stop, 1)
                         continue
                     if _looks_hls(first[:64]):
                         parts = [first]
@@ -211,7 +240,7 @@ async def record_url(
                         await resp.aclose()
                     except Exception:
                         pass
-                    await asyncio.sleep(2)
+                    await _wait(stop, 2)
     finally:
         try:
             proc.stdin.close()
@@ -224,6 +253,8 @@ async def record_url(
     segs = sorted(scratch.glob("seg*.ts"))
     out = dest_dir / "event.ts"
     if not segs:
+        if stop.is_set():
+            raise RuntimeError("stopped by user")
         raise RuntimeError("no segments captured")
     if len(segs) == 1:
         shutil.move(segs[0], out)
@@ -246,6 +277,14 @@ async def run_job(settings: Settings, job_id: int, url: str, dest: Path, duratio
         return
     async with _slot:
         stop = asyncio.Event()
+        _stops[job_id] = stop
+        cur = db.q("SELECT status, rec_end_utc FROM jobs WHERE id = ?", (job_id,))
+        if cur and cur[0]["status"] in ("stopped", "missed", "failed", "done"):
+            db.log("info", f"job {job_id} not started — already {cur[0]['status']}")
+            _stops.pop(job_id, None)
+            return
+        if cur and cur[0]["rec_end_utc"] and int(cur[0]["rec_end_utc"]) <= int(time.time()):
+            stop.set()
         db.execute(
             "UPDATE jobs SET status=?, started_utc=? WHERE id=?",
             ("recording", int(time.time()), job_id),
@@ -265,8 +304,11 @@ async def run_job(settings: Settings, job_id: int, url: str, dest: Path, duratio
             )
             db.log("info", f"job {job_id} done → {path}")
         except Exception as e:
+            stopped = stop.is_set() or "stopped" in str(e).lower()
             db.execute(
                 "UPDATE jobs SET status=?, error=?, ended_utc=? WHERE id=?",
-                ("failed", str(e)[:400], int(time.time()), job_id),
+                ("stopped" if stopped else "failed", str(e)[:400], int(time.time()), job_id),
             )
-            db.log("error", f"job {job_id} failed: {e}")
+            db.log("info" if stopped else "error", f"job {job_id} {'stopped' if stopped else 'failed'}: {e}")
+        finally:
+            _stops.pop(job_id, None)

@@ -77,8 +77,20 @@ function when(ts) {
 }
 
 function badge(st) {
-  const cls = st === "done" ? "ok" : st === "recording" || st === "pending" ? "busy" : "err";
+  const cls = st === "done" ? "ok" : st === "recording" || st === "queued" || st === "pending" ? "busy" : st === "stopped" ? "busy" : "err";
   return `<span class="tag ${cls}">${st || "—"}</span>`;
+}
+
+async function stopJob(jobId, btn) {
+  if (!jobId) return;
+  if (btn) btn.disabled = true;
+  try {
+    await api(`/api/recordings/${jobId}/stop`, { method: "POST" });
+    render();
+  } catch (e) {
+    if (btn) btn.disabled = false;
+    alert(e.message);
+  }
 }
 
 async function render() {
@@ -131,6 +143,9 @@ function drawUpcoming(rows) {
     <button class="primary" id="refresh">Refresh</button></div>
     <p class="muted page-lead">Record queue, soonest first. <b>Match preview</b> scores channel names without opening a live stream.</p>
     <p id="calmsg" class="muted"></p>${body}`;
+  view.querySelectorAll(".stop").forEach((btn) => {
+    btn.onclick = () => stopJob(btn.dataset.job, btn);
+  });
   view.querySelectorAll(".preview").forEach((btn) => {
     btn.onclick = async () => {
       const card = btn.closest(".event");
@@ -175,12 +190,17 @@ function section(title, rows) {
     }
     const st = intent(r);
     const t = new Date(r.start_utc * 1000).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+    const live = r.status === "recording" || r.status === "queued";
+    const stopBtn = live && r.job_id
+      ? `<button type="button" class="ghost danger stop" data-job="${esc(r.job_id)}">Stop</button>`
+      : "";
     parts.push(`<div class="card event" data-eid="${esc(r.id)}">
       <div class="when">${esc(t)}</div>
       <div class="title"><b>${esc(r.title)}</b>
         <div class="hint"><span class="tag ${esc(r.sport)}">${esc(r.sport)}</span>
         <span class="muted">${esc(st.text)}</span></div></div>
       <div class="meta">${badge(r.status === "pending" ? "queued" : r.status)}
+        ${stopBtn}
         <button type="button" class="ghost preview">Match preview</button></div>
       <div class="preview-out muted"></div>
     </div>`);
@@ -222,12 +242,20 @@ function drawRecs(rows, s = {}, cats = []) {
   </div>`;
   const body = !rows.length
     ? `<p class="empty muted">Nothing captured yet. This list fills when a job is recording or finished — Upcoming is the queue, not the library.</p>`
-    : `<table><thead><tr><th>When</th><th>Title</th><th>Status</th><th>File</th></tr></thead>
-    <tbody>${rows.map((r) => `<tr>
-      <td>${when(r.start_utc)}</td><td>${r.title}</td><td>${badge(r.status)}</td>
+    : `<table><thead><tr><th>When</th><th>Title</th><th>Status</th><th>File</th><th></th></tr></thead>
+    <tbody>${rows.map((r) => {
+      const live = r.status === "recording" || r.status === "queued";
+      const stop = live ? `<button type="button" class="ghost danger stop" data-job="${r.id}">Stop</button>` : "";
+      return `<tr>
+      <td>${when(r.start_utc)}</td><td>${esc(r.title)}</td><td>${badge(r.status)}</td>
       <td class="muted">${esc(r.path || r.error || "")}</td>
-    </tr>`).join("")}</tbody></table>`;
+      <td>${stop}</td>
+    </tr>`;
+    }).join("")}</tbody></table>`;
   view.innerHTML = `<div class="page-head"><h2>Recordings</h2></div>${where}${test}${body}`;
+  view.querySelectorAll(".stop").forEach((btn) => {
+    btn.onclick = () => stopJob(btn.dataset.job, btn);
+  });
   const pickNflNet = (streams) => {
     const box = $("#tchan");
     box.innerHTML = streams.map((x) =>

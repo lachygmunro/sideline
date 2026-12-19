@@ -239,7 +239,7 @@ def upcoming(_: str = Depends(require_user)):
                   j.id AS job_id, j.status, j.channel_name, j.error, j.path
            FROM events e LEFT JOIN jobs j ON j.event_id = e.id
            WHERE e.end_utc >= ?
-             AND IFNULL(j.status, 'pending') NOT IN ('missed', 'done', 'failed')
+             AND IFNULL(j.status, 'pending') NOT IN ('missed', 'done', 'failed', 'stopped')
            ORDER BY e.start_utc""",
         (now,),
     )
@@ -296,12 +296,22 @@ async def record_now(body: RecordNowIn, _: str = Depends(require_user)):
     return {k: v for k, v in out.items() if k not in ("url",)}
 
 
+@app.post("/api/recordings/{job_id}/stop")
+def stop_recording(job_id: int, _: str = Depends(require_user)):
+    from app import capture
+
+    try:
+        return capture.request_stop(job_id)
+    except RuntimeError as e:
+        raise HTTPException(400, str(e)) from e
+
+
 @app.get("/api/recordings")
 def recordings(_: str = Depends(require_user)):
     return db.q(
         """SELECT j.*, e.title, e.sport, e.start_utc
            FROM jobs j JOIN events e ON e.id = j.event_id
-           WHERE j.status IN ('done', 'failed', 'missed', 'recording', 'queued')
+           WHERE j.status IN ('done', 'failed', 'missed', 'recording', 'queued', 'stopped')
            ORDER BY j.id DESC LIMIT 100"""
     )
 
