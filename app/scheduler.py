@@ -79,29 +79,6 @@ def _follows_for(sport: str) -> list[dict]:
     return rows
 
 
-def _probe(settings: Settings, stream_id: int) -> bool:
-    import httpx
-
-    origin = xtream.origin_netloc(settings)
-    try:
-        with httpx.Client(timeout=8.0, headers={"User-Agent": xtream.UA}, verify=False, follow_redirects=False) as c:
-            for url in xtream.stream_url_candidates(settings, stream_id):
-                cur = capture.align_url(url, origin)
-                for _ in range(6):
-                    r = c.get(cur)
-                    if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("location"):
-                        cur = capture.align_url(str(r.headers["location"]), origin)
-                        continue
-                    if r.status_code < 400 and len(r.content) > 32:
-                        return True
-                    db.log("warn", f"probe {r.status_code} {capture.redact(cur)}")
-                    break
-    except Exception as e:
-        db.log("warn", f"probe {type(e).__name__}")
-        return False
-    return False
-
-
 def follow_for(event: dict) -> dict | None:
     follows = _follows_for(event["sport"])
     follow = follows[0] if follows else None
@@ -170,12 +147,29 @@ def rank_candidates(settings: Settings, event: dict, follow: dict | None, use_ep
     return [x for x in out if x["kind"] == "preferred"] + fb
 
 
-def pick_stream(settings: Settings, event: dict, follow: dict | None) -> tuple[int, str] | None:
-    for c in rank_candidates(settings, event, follow, use_epg=True):
-        if c["stream_id"] and _probe(settings, c["stream_id"]):
-            db.log("info", f"matched {event['title']} → {c['name']} ({c['why'][:80]})")
-            return c["stream_id"], c["name"]
-    return None
+def limit_plan(ranked: list[dict], failover: bool = True, max_tries: int = 4) -> list[dict]:
+    """Preferred then scored fallbacks; unique stream ids; cap so we do not walk the whole bouquet."""
+    n = 1 if not failover else max(1, min(int(max_tries or 4), 8))
+    out: list[dict] = []
+    seen: set[int] = set()
+    for c in ranked:
+        sid = int(c.get("stream_id") or 0)
+        if not sid or sid in seen:
+            continue
+        seen.add(sid)
+        out.append(c)
+        if len(out) >= n:
+            break
+    return out
+
+
+def recording_plan(settings: Settings, event: dict, follow: dict | None) -> list[dict]:
+    ranked = rank_candidates(settings, event, follow, use_epg=True)
+    plan = limit_plan(ranked, bool(settings.channel_failover), int(settings.max_channel_tries or 4))
+    if plan:
+        names = ", ".join(c["name"] for c in plan)
+        db.log("info", f"matched {event['title']} → {names}")
+    return plan
 
 
 def _dest(settings: Settings, event: dict) -> Path:
@@ -294,7 +288,7 @@ def start_now(
         "stream_id": sid,
         "channel_name": name,
         "minutes": minutes,
-        "url": url,
+        "targets": [(sid, name, url)],
         "dest": str(dest),
         "duration_s": minutes * 60,
         "path": str(dest / "event.ts"),
@@ -322,27 +316,30 @@ async def tick(settings: Settings) -> None:
             continue
         if j["status"] == "pending" and start <= now <= end:
             follow = follow_for(j)
-            pick = pick_stream(settings, j, follow)
-            if not pick:
+            plan = recording_plan(settings, j, follow)
+            if not plan:
                 db.execute(
                     "UPDATE jobs SET status=?, error=? WHERE id=?",
-                    ("failed", "no working stream", j["id"]),
+                    ("failed", "no matching channel", j["id"]),
                 )
                 db.log("error", f"no stream for {j['title']}")
                 continue
-            sid, name = pick
+            sid, name = plan[0]["stream_id"], plan[0]["name"]
             db.execute(
                 "UPDATE jobs SET status=?, stream_id=?, channel_name=? WHERE id=?",
                 ("queued", sid, name, j["id"]),
             )
             dest = _dest(settings, j)
-            url = xtream.stream_url(settings, sid)
             db.execute(
                 "UPDATE jobs SET rec_end_utc=?, scheduled_end_utc=? WHERE id=?",
                 (end, end, j["id"]),
             )
             dur = max(60, end - now)
-            asyncio.create_task(capture.run_job(settings, j["id"], url, dest, dur))
+            targets = [
+                (int(c["stream_id"]), c["name"], xtream.stream_url(settings, int(c["stream_id"])))
+                for c in plan
+            ]
+            asyncio.create_task(capture.run_job(settings, j["id"], targets, dest, dur))
 
 
 async def loop(settings: Settings) -> None:
