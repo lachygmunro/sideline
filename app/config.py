@@ -33,6 +33,9 @@ class Settings(BaseSettings):
     auto_stop_early: int = 0
     auto_stop_cap_min: int = 60
 
+    channel_failover: int = 1
+    max_channel_tries: int = 4
+
 
 def get_settings() -> Settings:
     return Settings()

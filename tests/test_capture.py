@@ -1,6 +1,7 @@
 import unittest
 
 from app.capture import align_url, next_cdn_url, redact, to_http
+from app.scheduler import limit_plan
 
 
 class AlignTests(unittest.TestCase):
@@ -36,6 +37,23 @@ class AlignTests(unittest.TestCase):
             "761.example.com",
         )
         self.assertIsNone(nxt)
+
+
+class PlanTests(unittest.TestCase):
+    def test_limit_plan_caps_and_dedupes(self):
+        ranked = [
+            {"stream_id": 1, "name": "A"},
+            {"stream_id": 1, "name": "A dup"},
+            {"stream_id": 2, "name": "B"},
+            {"stream_id": 3, "name": "C"},
+        ]
+        plan = limit_plan(ranked, failover=True, max_tries=2)
+        self.assertEqual([c["stream_id"] for c in plan], [1, 2])
+
+    def test_failover_off_is_first_only(self):
+        ranked = [{"stream_id": 1, "name": "A"}, {"stream_id": 2, "name": "B"}]
+        plan = limit_plan(ranked, failover=False, max_tries=8)
+        self.assertEqual([c["stream_id"] for c in plan], [1])
 
 
 if __name__ == "__main__":

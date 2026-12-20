@@ -112,6 +112,8 @@ KV_KEYS = (
     "auto_stop_enabled",
     "auto_stop_early",
     "auto_stop_cap_min",
+    "channel_failover",
+    "max_channel_tries",
 )
 
 

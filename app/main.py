@@ -82,6 +82,8 @@ class SettingsIn(BaseModel):
     auto_stop_enabled: int | None = None
     auto_stop_early: int | None = None
     auto_stop_cap_min: int | None = None
+    channel_failover: int | None = None
+    max_channel_tries: int | None = None
 
 
 def _public_settings() -> dict:
@@ -102,6 +104,8 @@ def _public_settings() -> dict:
         "auto_stop_enabled": bool(settings.auto_stop_enabled),
         "auto_stop_early": bool(settings.auto_stop_early),
         "auto_stop_cap_min": settings.auto_stop_cap_min,
+        "channel_failover": bool(settings.channel_failover),
+        "max_channel_tries": settings.max_channel_tries,
     }
 
 
@@ -302,9 +306,9 @@ async def record_now(body: RecordNowIn, _: str = Depends(require_user)):
     except RuntimeError as e:
         raise HTTPException(409 if "slot" in str(e).lower() else 400, str(e)) from e
     asyncio.create_task(
-        capture.run_job(settings, out["job_id"], out["url"], Path(out["dest"]), out["duration_s"])
+        capture.run_job(settings, out["job_id"], out["targets"], Path(out["dest"]), out["duration_s"])
     )
-    return {k: v for k, v in out.items() if k not in ("url",)}
+    return {k: v for k, v in out.items() if k not in ("url", "targets")}
 
 
 @app.post("/api/recordings/{job_id}/stop")

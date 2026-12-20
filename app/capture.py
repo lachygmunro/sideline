@@ -259,12 +259,12 @@ async def _cffi_loop(
     ffmpeg_in,
     get_end: Callable[[], int],
     stop: asyncio.Event,
-) -> bool:
-    """Chrome TLS on /live; /stream stays on Location host over HTTP (token + Host are sanc-N)."""
+) -> int | None:
+    """Chrome TLS on /live; /stream on Location host over HTTP. 0 = no video (try next), None = no cffi."""
     try:
         from curl_cffi.requests import AsyncSession
     except ImportError:
-        return False
+        return None
 
     origin_netloc = urlparse(url).netloc or origin_netloc
     funnel = urlparse("http://" + origin_netloc).hostname or urlparse(url).hostname or ""
@@ -293,7 +293,10 @@ async def _cffi_loop(
         except Exception:
             continue
     if session is None:
-        return False
+        return None
+    total = 0
+    empty = 0
+    max_empty = 2
     async with session as s:
         while time.time() < get_end() and not stop.is_set():
             cur = cur0
@@ -372,10 +375,19 @@ async def _cffi_loop(
             except Exception as e:
                 db.log("warn", f"cffi {type(e).__name__}: {e}")
             if got:
+                total += got
+                empty = 0
                 db.log("info", f"cffi wrote {got} bytes")
             else:
+                empty += 1
+                if total == 0 and empty >= max_empty:
+                    db.log("warn", f"cffi no video after {empty} opens — next channel")
+                    return 0
+                if total > 0 and empty >= 5:
+                    db.log("warn", "cffi lost stream after video; not hopping mid-event")
+                    return total
                 await _wait(stop, 4)
-    return True
+    return total
 
 
 def _connect_to_args(origin_netloc: str) -> list[str]:
@@ -485,7 +497,12 @@ async def _hls_segments(
 
 
 async def record_url(
-    settings: Settings, url: str, dest_dir: Path, get_end: Callable[[], int], stop: asyncio.Event,
+    settings: Settings,
+    targets: list[tuple[int, str, str]],
+    dest_dir: Path,
+    get_end: Callable[[], int],
+    stop: asyncio.Event,
+    job_id: int | None = None,
 ) -> Path:
     dest_dir.mkdir(parents=True, exist_ok=True)
     scratch = dest_dir / "scratch"
@@ -508,70 +525,27 @@ async def record_url(
         *cmd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
     )
     assert proc.stdin
-    sid = 0
+    if not targets:
+        raise RuntimeError("no channels to try")
     try:
-        path = urlparse(url).path.rstrip("/")
-        sid = int(path.rsplit("/", 1)[-1].split(".")[0])
-    except ValueError:
-        pass
-    candidates = xtream.stream_url_candidates(settings, sid) if sid else [url]
-    if url not in candidates:
-        candidates = [url] + candidates
-    working = url
-    try:
-        used_cffi = await _cffi_loop(working, origin, proc.stdin, get_end, stop)
-        if not used_cffi:
-            timeout = httpx.Timeout(connect=10.0, read=None, write=20.0, pool=10.0)
-            async with httpx.AsyncClient(timeout=timeout, headers=_hop_headers(), verify=False, http2=False) as client:
-                while time.time() < get_end() and not stop.is_set():
-                    resp = None
-                    for cand in [working] + [c for c in candidates if c != working]:
-                        try:
-                            resp = await _open(client, cand, origin, stop)
-                            if cand != working:
-                                db.log("info", f"stream opened {redact(cand)}")
-                                working = cand
-                            break
-                        except Exception as e:
-                            db.log("warn", f"open failed: {e}")
-                            continue
-                    if resp is None:
-                        await _wait(stop, 2)
-                        continue
-                    chunks = resp.aiter_bytes()
-                    try:
-                        first = await anext(chunks, b"")
-                        if not first:
-                            await resp.aclose()
-                            await _wait(stop, 1)
-                            continue
-                        if _looks_hls(first[:64]):
-                            parts = [first]
-                            async for chunk in chunks:
-                                parts.append(chunk)
-                            await resp.aclose()
-                            text = b"".join(parts).decode("utf-8", "replace")
-                            async for seg in _hls_segments(client, text, str(resp.request.url), origin, stop):
-                                if time.time() >= get_end() or stop.is_set():
-                                    break
-                                proc.stdin.write(seg)
-                                await proc.stdin.drain()
-                        else:
-                            proc.stdin.write(first)
-                            await proc.stdin.drain()
-                            async for chunk in chunks:
-                                if time.time() >= get_end() or stop.is_set():
-                                    break
-                                proc.stdin.write(chunk)
-                                await proc.stdin.drain()
-                            await resp.aclose()
-                    except Exception as e:
-                        db.log("warn", f"pipe stalled: {type(e).__name__}; relaunching")
-                        try:
-                            await resp.aclose()
-                        except Exception:
-                            pass
-                        await _wait(stop, 2)
+        n = len(targets)
+        for i, (sid, name, url) in enumerate(targets):
+            if stop.is_set() or time.time() >= get_end():
+                break
+            if job_id:
+                db.execute(
+                    "UPDATE jobs SET stream_id=?, channel_name=? WHERE id=?",
+                    (sid, name, job_id),
+                )
+            db.log("info", f"channel {i + 1}/{n} {name} ({sid})")
+            wrote = await _cffi_loop(url, origin, proc.stdin, get_end, stop)
+            if wrote:
+                break
+            if wrote is None:
+                db.log("warn", "curl_cffi missing; not falling through to OpenSSL httpx")
+                break
+            db.log("warn", f"channel {name} produced no video")
+            await _wait(stop, 2)
     except asyncio.CancelledError:
         stop.set()
     finally:
@@ -603,7 +577,13 @@ async def record_url(
     return out
 
 
-async def run_job(settings: Settings, job_id: int, url: str, dest: Path, duration_s: int) -> None:
+async def run_job(
+    settings: Settings,
+    job_id: int,
+    targets: list[tuple[int, str, str]],
+    dest: Path,
+    duration_s: int,
+) -> None:
     me = asyncio.current_task()
     if me:
         _tasks[job_id] = me
@@ -625,7 +605,8 @@ async def run_job(settings: Settings, job_id: int, url: str, dest: Path, duratio
                 "UPDATE jobs SET status=?, started_utc=? WHERE id=?",
                 ("recording", int(time.time()), job_id),
             )
-            db.log("info", f"job {job_id} recording {redact(url)}")
+            names = ", ".join(t[1] for t in targets)
+            db.log("info", f"job {job_id} recording {names}")
             try:
                 def get_end() -> int:
                     rows = db.q("SELECT rec_end_utc FROM jobs WHERE id = ?", (job_id,))
@@ -633,7 +614,7 @@ async def run_job(settings: Settings, job_id: int, url: str, dest: Path, duratio
                         return int(rows[0]["rec_end_utc"])
                     return int(time.time()) + duration_s
 
-                path = await record_url(settings, url, dest, get_end, stop)
+                path = await record_url(settings, targets, dest, get_end, stop, job_id=job_id)
                 db.execute(
                     "UPDATE jobs SET status=?, path=?, ended_utc=? WHERE id=?",
                     ("done", str(path), int(time.time()), job_id),

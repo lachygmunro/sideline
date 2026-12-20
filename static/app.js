@@ -127,7 +127,7 @@ function dayLabel(ts) {
 function intent(r) {
   if (r.status === "recording") return { cls: "busy", text: "Recording now" };
   if (r.status === "queued") return { cls: "busy", text: "Starting…" };
-  if (r.channel_name) return { cls: "ok", text: `Will use ${r.channel_name}` };
+  if (r.channel_name) return { cls: "ok", text: `Will try ${r.channel_name} first` };
   return { cls: "ok", text: "Preferred, then fallback groups" };
 }
 
@@ -354,6 +354,12 @@ function drawSettings(s) {
       <label class="field">Max extra minutes
         <input type="number" name="auto_stop_cap_min" value="${s.auto_stop_cap_min}" />
       </label>
+      <h3>Channel failover</h3>
+      <p class="muted">Rank preferred, then fallback matches. Two failed opens on a channel and we move on — we do not keep retrying a dead stream.</p>
+      <label class="field"><span><input type="checkbox" id="channel_failover" ${s.channel_failover ? "checked" : ""} /> Try next ranked channel if the first has no video</span></label>
+      <label class="field">Max channels to try
+        <input type="number" name="max_channel_tries" min="1" max="8" value="${s.max_channel_tries}" />
+      </label>
       <p class="muted">Media path ${esc(s.media_dir)} (Docker volume). Web login stays in <code>.env</code>.</p>
       <p id="smsg"></p>
       <div class="row">
@@ -371,6 +377,8 @@ function drawSettings(s) {
     }
     body.auto_stop_enabled = $("#auto_stop_enabled").checked ? 1 : 0;
     body.auto_stop_early = $("#auto_stop_early").checked ? 1 : 0;
+    body.channel_failover = $("#channel_failover").checked ? 1 : 0;
+    body.max_channel_tries = Number($("[name=max_channel_tries]").value);
     try {
       await api("/api/settings", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
       cats = [];
@@ -450,7 +458,7 @@ function followCard(f) {
   const gHtml = groups.length
     ? groups.map((gid) => `<span class="chip">${esc(catName(gid))}
         <button type="button" data-rmg="${esc(gid)}">×</button></span>`).join("")
-    : `<span class="muted">If preferred channels are dead, Sideline scans these groups for both teams / UFC tokens.</span>`;
+    : `<span class="muted">If preferred channels have no video, Sideline tries the next ranked match in these groups (capped in Settings).</span>`;
   return `<div class="card" data-id="${f.id}">
     <div class="row"><b>${esc(f.team_name)}</b> <span class="tag ${esc(f.sport)}">${esc(f.sport)}</span>
       <button class="ghost danger" data-del="${f.id}">Remove follow</button></div>
