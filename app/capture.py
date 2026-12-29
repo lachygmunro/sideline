@@ -1,15 +1,14 @@
-"""Capture live Xtream via curl_cffi into 8s TS segments, then concat."""
+"""Capture live Xtream with ffmpeg opening the URL (DVarr-style), 8s TS segments, concat."""
 
 from __future__ import annotations
 
 import asyncio
 import shutil
-import socket
 import subprocess
 import time
 from collections.abc import Callable
 from pathlib import Path
-from urllib.parse import urljoin, urlparse, urlunparse
+from urllib.parse import urlparse, urlunparse
 
 from app import db, xtream
 from app.config import Settings
@@ -18,6 +17,8 @@ UA = xtream.UA
 _slot = asyncio.Lock()
 _stops: dict[int, asyncio.Event] = {}
 _tasks: dict[int, asyncio.Task] = {}
+
+STALL_S = 25
 
 
 async def _wait(stop: asyncio.Event, seconds: float) -> None:
@@ -83,224 +84,105 @@ def redact(url: str) -> str:
     return urlunparse((u.scheme, u.netloc, "/".join(parts), "", q, ""))
 
 
-def registrable(host: str) -> str:
-    host = (host or "").split(":")[0].lower()
-    p = [x for x in host.split(".") if x]
-    return ".".join(p[-2:]) if len(p) >= 2 else host
+def ffmpeg_cmd(ffmpeg: str, url: str, pattern: str) -> list[str]:
+    """Same live-TS input flags as DVarr RecorderSupervisor (no content-verify)."""
+    is_hls = ".m3u8" in url.lower()
+    cmd = [
+        ffmpeg, "-hide_banner", "-loglevel", "warning", "-nostats",
+        "-user_agent", UA,
+    ]
+    if not is_hls:
+        cmd += [
+            "-reconnect", "1", "-reconnect_streamed", "1",
+            "-reconnect_on_network_error", "1", "-reconnect_delay_max", "10",
+        ]
+    cmd += ["-rw_timeout", "15000000"]
+    if not is_hls:
+        cmd += ["-reconnect_at_eof", "1"]
+    cmd += [
+        "-fflags", "+genpts", "-analyzeduration", "10M", "-probesize", "10M",
+        "-i", url,
+        "-map", "0:v:0", "-map", "0:a?", "-c", "copy", "-max_muxing_queue_size", "4096",
+        "-copyts",
+        "-f", "segment", "-segment_time", "8", "-segment_atclocktime", "1",
+        "-segment_format", "mpegts", "-strftime", "1",
+        pattern,
+    ]
+    return cmd
 
 
-def align_url(url: str, origin_netloc: str) -> str:
-    """Keep CDN 302 paths but pin host:port to the panel (disposable CDN names)."""
-    if not origin_netloc:
-        return url
-    u = urlparse(url)
-    origin = urlparse("http://" + origin_netloc)
-    origin_host = origin.hostname or origin_netloc.split(":")[0]
-    if not u.hostname:
-        return url
-    if u.hostname.lower() == origin_host.lower():
-        if not origin.port or u.port == origin.port:
-            return url
-    if registrable(u.hostname) != registrable(origin_host):
-        return url
-    return urlunparse((u.scheme, origin_netloc, u.path, u.params, u.query, u.fragment))
-
-
-def next_cdn_url(cur: str, location: str, panel_host: str) -> str | None:
-    """Follow Location as written (including https). Stay on the same site as the panel."""
-    raw = urljoin(cur, location)
-    dest = urlparse(raw).hostname or ""
-    if not dest:
-        return raw
-    roots = {registrable(panel_host or ""), registrable(urlparse(cur).hostname or "")}
-    roots.discard("")
-    if roots and registrable(dest) not in roots:
-        return None
-    return raw
-
-
-def _hop_headers() -> dict[str, str]:
-    return {"User-Agent": UA}
-
-
-def _panel_ip(host: str, port: int = 443) -> str:
-    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    return infos[0][4][0]
-
-
-def _pin_dns(session, host: str, ip: str) -> None:
-    from curl_cffi import CurlOpt
-
-    if host and ip:
-        session.curl_options = {
-            CurlOpt.RESOLVE: [f"{host}:80:{ip}", f"{host}:443:{ip}"],
-        }
-    else:
-        session.curl_options = {}
-
-
-async def _cffi_get(session, url: str, referer: str | None = None):
-    from curl_cffi import CurlHttpVersion
-
-    headers = dict(_hop_headers())
-    if referer:
-        headers["Referer"] = referer
-    db.log("info", f"cffi GET {redact(url)}")
-    return await session.get(
-        url,
-        allow_redirects=False,
-        stream=True,
-        headers=headers,
-        http_version=CurlHttpVersion.V1_1,
-    )
-
-
-async def _cffi_loop(
+async def _ffmpeg_pass(
     url: str,
-    origin_netloc: str,
-    ffmpeg_in,
+    scratch: Path,
+    launch: int,
     get_end: Callable[[], int],
     stop: asyncio.Event,
-) -> int | None:
-    """Chrome TLS; follow CDN 302/301 as written; pin edge DNS to the panel. 0 = no video."""
-    try:
-        from curl_cffi.requests import AsyncSession
-    except ImportError:
-        return None
+    ffmpeg: str,
+) -> int:
+    """One ffmpeg until window/stop/exit/stall. Returns new segment count."""
+    before = set(scratch.glob("seg-*.ts"))
+    pattern = str(scratch / f"seg-%Y%m%d-%H%M%S-L{launch:03d}.ts")
+    cmd = ffmpeg_cmd(ffmpeg, url, pattern)
+    db.log("info", f"ffmpeg -i {redact(url)} launch {launch}")
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    err_tail = bytearray()
 
-    origin_netloc = urlparse(url).netloc or origin_netloc
-    funnel = urlparse("http://" + origin_netloc).hostname or urlparse(url).hostname or ""
-    try:
-        funnel_ip = _panel_ip(funnel)
-    except OSError as e:
-        db.log("warn", f"cffi resolve {funnel}: {e}")
-        funnel_ip = ""
-    db.log("info", f"capture via curl_cffi Chrome TLS; panel {funnel} ({funnel_ip or 'dns'})")
-    cur0 = url
-    session = None
-    for name in ("chrome131", "chrome124", "chrome120", "chrome"):
+    async def _stderr() -> None:
+        assert proc.stderr
         try:
-            from curl_cffi import CurlHttpVersion
-
-            session = AsyncSession(
-                impersonate=name,
-                verify=False,
-                headers=_hop_headers(),
-                curl_options={},
-                http_version=CurlHttpVersion.V1_1,
-                default_headers=False,
-            )
-            db.log("info", f"cffi impersonate {name}")
-            break
-        except Exception:
-            continue
-    if session is None:
-        return None
-    total = 0
-    empty = 0
-    max_empty = 2
-    async with session as s:
-        while time.time() < get_end() and not stop.is_set():
-            cur = cur0
-            got = 0
-            try:
-                for _ in range(10):
-                    if stop.is_set() or time.time() >= get_end():
-                        break
-                    referer = cur0 if "/stream" in (urlparse(cur).path or "") else None
-                    host = urlparse(cur).hostname or ""
-                    if host.lower() != funnel.lower():
-                        _pin_dns(s, host, funnel_ip)
-                    else:
-                        _pin_dns(s, "", "")
-                    try:
-                        resp = await _cffi_get(s, cur, referer=referer)
-                    except Exception as e:
-                        aligned = align_url(cur, origin_netloc)
-                        tls = "SSL" in type(e).__name__ or "TLS" in str(e).upper() or "35" in str(e)
-                        if tls and aligned != cur:
-                            db.log("warn", f"cffi TLS on edge host; retry panel {redact(aligned)}")
-                            _pin_dns(s, "", "")
-                            cur = aligned
-                            resp = await _cffi_get(s, cur, referer=referer)
-                        else:
-                            raise
-                    code = resp.status_code
-                    loc = resp.headers.get("location") or resp.headers.get("Location")
-                    if code in (301, 302, 303, 307, 308) and loc:
-                        nxt = next_cdn_url(cur, loc, funnel)
-                        raw = urljoin(cur, loc)
-                        db.log(
-                            "info",
-                            f"cffi redirect {code} {redact(cur)} → {redact(nxt or raw)} "
-                            f"(location host {urlparse(raw).hostname})",
-                        )
-                        try:
-                            await resp.acontent()
-                        except Exception:
-                            pass
-                        try:
-                            await resp.aclose()
-                        except Exception:
-                            pass
-                        if nxt is None:
-                            db.log("warn", "cffi stop: redirect left the panel domain")
-                            break
-                        cur = nxt
-                        continue
-                    if code == 503 or code >= 400:
-                        snippet = b""
-                        try:
-                            snippet = await resp.acontent()
-                        except Exception:
-                            pass
-                        try:
-                            await resp.aclose()
-                        except Exception:
-                            pass
-                        db.log("warn", f"cffi {code} {redact(cur)} {snippet[:80]!r}")
-                        break
-                    aiter = getattr(resp, "aiter_content", None) or getattr(resp, "aiter_bytes", None)
-                    if aiter is None:
-                        body = await resp.acontent()
-                        if body:
-                            ffmpeg_in.write(body)
-                            await ffmpeg_in.drain()
-                            got += len(body)
-                        await resp.aclose()
-                        break
-                    async for chunk in aiter():
-                        if time.time() >= get_end() or stop.is_set():
-                            break
-                        if not chunk:
-                            continue
-                        if got == 0 and chunk.lstrip()[:1] == b"{":
-                            db.log("warn", f"cffi JSON {chunk[:80]!r}")
-                            break
-                        ffmpeg_in.write(chunk)
-                        await ffmpeg_in.drain()
-                        got += len(chunk)
-                    try:
-                        await resp.aclose()
-                    except Exception:
-                        pass
+            while True:
+                chunk = await proc.stderr.read(4096)
+                if not chunk:
                     break
-            except Exception as e:
-                db.log("warn", f"cffi {type(e).__name__}: {e}")
-            if got:
-                total += got
-                empty = 0
-                db.log("info", f"cffi wrote {got} bytes")
-            else:
-                empty += 1
-                if total == 0 and empty >= max_empty:
-                    db.log("warn", f"cffi no video after {empty} opens — next channel")
-                    return 0
-                if total > 0 and empty >= 5:
-                    db.log("warn", "cffi lost stream after video; not hopping mid-event")
-                    return total
-                await _wait(stop, 4)
-    return total
+                err_tail.extend(chunk)
+                if len(err_tail) > 4000:
+                    del err_tail[:-2000]
+        except Exception:
+            pass
+
+    reader = asyncio.create_task(_stderr())
+    last_growth = time.time()
+    last_n = 0
+    try:
+        while True:
+            if stop.is_set() or time.time() >= get_end():
+                break
+            rc = proc.returncode
+            if rc is not None:
+                snippet = bytes(err_tail[-400:]).decode("utf-8", "replace").strip()
+                db.log("info" if rc == 0 else "warn", f"ffmpeg exit {rc} {snippet[:240]}")
+                break
+            n = len(set(scratch.glob("seg-*.ts")) - before)
+            if n > last_n:
+                last_n = n
+                last_growth = time.time()
+            elif time.time() - last_growth >= STALL_S:
+                db.log("warn", f"ffmpeg stall — no new segment in {STALL_S}s")
+                break
+            await _wait(stop, 1)
+    finally:
+        if proc.returncode is None:
+            proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=8)
+            except Exception:
+                proc.kill()
+                try:
+                    await proc.wait()
+                except Exception:
+                    pass
+        if not reader.done():
+            reader.cancel()
+            try:
+                await reader
+            except asyncio.CancelledError:
+                pass
+    return len(set(scratch.glob("seg-*.ts")) - before)
 
 
 async def record_url(
@@ -317,24 +199,11 @@ async def record_url(
     if scratch.exists():
         shutil.rmtree(scratch, ignore_errors=True)
     scratch.mkdir(parents=True)
-    origin = xtream.origin_netloc(settings)
     ffmpeg = shutil.which("ffmpeg") or "ffmpeg"
-    seg_pat = str(scratch / "seg%05d.ts")
-    cmd = [
-        ffmpeg, "-hide_banner", "-loglevel", "error",
-        "-fflags", "+genpts+discardcorrupt",
-        "-f", "mpegts", "-i", "pipe:0",
-        "-c", "copy", "-map", "0",
-        "-f", "segment", "-segment_time", "8", "-segment_format", "mpegts",
-        "-reset_timestamps", "1",
-        seg_pat,
-    ]
-    proc = await asyncio.create_subprocess_exec(
-        *cmd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
-    )
-    assert proc.stdin
     if not targets:
         raise RuntimeError("no channels to try")
+    launch = 0
+    captured = False
     try:
         n = len(targets)
         for i, (sid, name, url) in enumerate(targets):
@@ -346,25 +215,24 @@ async def record_url(
                     (sid, name, job_id),
                 )
             db.log("info", f"channel {i + 1}/{n} {name} ({sid})")
-            wrote = await _cffi_loop(url, origin, proc.stdin, get_end, stop)
-            if wrote:
+            empty = 0
+            while time.time() < get_end() and not stop.is_set():
+                launch += 1
+                wrote = await _ffmpeg_pass(url, scratch, launch, get_end, stop, ffmpeg)
+                if wrote:
+                    captured = True
+                    empty = 0
+                    continue
+                empty += 1
+                if empty >= 2:
+                    db.log("warn", f"channel {name} produced no video")
+                    break
+                await _wait(stop, 2)
+            if stop.is_set() or time.time() >= get_end():
                 break
-            if wrote is None:
-                raise RuntimeError("curl_cffi is not installed")
-            db.log("warn", f"channel {name} produced no video")
-            await _wait(stop, 2)
     except asyncio.CancelledError:
         stop.set()
-    finally:
-        try:
-            proc.stdin.close()
-        except Exception:
-            pass
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=15)
-        except Exception:
-            proc.kill()
-    segs = sorted(scratch.glob("seg*.ts"))
+    segs = sorted(scratch.glob("seg-*.ts"))
     stem = (file_stem or dest_dir.name).strip() or "recording"
     stem = "".join(c if c.isalnum() or c in " -_" else " " for c in stem).strip()
     stem = " ".join(stem.split())[:120] or "recording"
@@ -405,7 +273,7 @@ async def run_job(
         async with _slot:
             stop = asyncio.Event()
             _stops[job_id] = stop
-            cur = db.q("SELECT status, rec_end_utc FROM jobs WHERE id = ?", (job_id,))
+            cur = db.q("SELECT id, status, rec_end_utc FROM jobs WHERE id = ?", (job_id,))
             if cur and cur[0]["status"] in ("stopped", "missed", "failed", "done"):
                 db.log("info", f"job {job_id} not started — already {cur[0]['status']}")
                 return
