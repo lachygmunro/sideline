@@ -128,7 +128,7 @@ function intent(r) {
   if (r.status === "recording") return { cls: "busy", text: "Recording now" };
   if (r.status === "queued") return { cls: "busy", text: "Starting…" };
   if (r.channel_name) return { cls: "ok", text: `Will try ${r.channel_name} first` };
-  return { cls: "ok", text: "Preferred, then fallback groups" };
+  return { cls: "ok", text: "Best match in your channel groups" };
 }
 
 function drawUpcoming(rows) {
@@ -141,7 +141,7 @@ function drawUpcoming(rows) {
     : `${section("Upcoming - Next 2 weeks", soon)}${section("Upcoming - Later", later)}`;
   view.innerHTML = `<div class="page-head"><h2>Upcoming</h2>
     <button class="primary" id="refresh">Refresh</button></div>
-    <p class="muted page-lead">Record queue, soonest first. <b>Match preview</b> scores channel names without opening a live stream.</p>
+    <p class="muted page-lead">Record queue, soonest first. <b>Match preview</b> ranks name + EPG in your channel groups without opening a live stream.</p>
     <p id="calmsg" class="muted"></p>${body}`;
   view.querySelectorAll(".stop").forEach((btn) => {
     btn.onclick = () => stopJob(btn.dataset.job, btn);
@@ -154,7 +154,7 @@ function drawUpcoming(rows) {
       try {
         const r = await api(`/api/upcoming/${encodeURIComponent(card.dataset.eid)}/match`);
         if (!r.candidates.length) {
-          out.textContent = "No named match yet. If the UFC PPV channel is only created a few days out, add it as preferred when it appears — or wait; fallback will pick it up once the title contains UFC / both fighters.";
+          out.textContent = "No match in your channel groups yet. Add groups on Follows. UFC PPV names often appear only a few days out — EPG/title has to contain the event.";
           return;
         }
         out.innerHTML = r.candidates.map((c) =>
@@ -355,7 +355,7 @@ function drawSettings(s) {
         <input type="number" name="auto_stop_cap_min" value="${s.auto_stop_cap_min}" />
       </label>
       <h3>Channel failover</h3>
-      <p class="muted">Rank preferred, then fallback matches. Two failed opens on a channel and we move on — we do not keep retrying a dead stream.</p>
+      <p class="muted">Rank name + EPG matches in your channel groups. Two failed opens and we move to the next match — we do not keep retrying a dead stream.</p>
       <label class="field"><span><input type="checkbox" id="channel_failover" ${s.channel_failover ? "checked" : ""} /> Try next ranked channel if the first has no video</span></label>
       <label class="field">Max channels to try
         <input type="number" name="max_channel_tries" min="1" max="8" value="${s.max_channel_tries}" />
@@ -405,10 +405,11 @@ function catName(id) {
 }
 
 function groupOpts(sport) {
-  const n = sport === "ufc" ? /ufc|mma|ppv/i : /nba|basket/i;
-  const hit = cats.filter((c) => n.test(c.name));
-  const list = hit.length ? hit : cats;
-  return list.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join("");
+  const n = sport === "ufc" ? /ufc|mma|ppv|fight/i : /nba|basket|sport/i;
+  const hit = [];
+  const rest = [];
+  for (const c of cats) (n.test(c.name) ? hit : rest).push(c);
+  return [...hit, ...rest].map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join("");
 }
 
 async function drawFollows(follows) {
@@ -449,37 +450,36 @@ function followCard(f) {
   const opts = groupOpts(f.sport);
   const prefHtml = pref.length
     ? pref.map((p, i) => `<span class="chip">
-        ${i + 1}. ${esc(p.name || p.stream_id)}
-        <button type="button" data-up="${i}" ${i === 0 ? "disabled" : ""}>↑</button>
-        <button type="button" data-down="${i}" ${i === pref.length - 1 ? "disabled" : ""}>↓</button>
+        ${esc(p.name || p.stream_id)}
         <button type="button" data-rm="${i}">×</button>
       </span>`).join("")
-    : `<span class="muted">None yet — load a group below and click a channel. Tried first at record time.</span>`;
+    : `<span class="muted">Optional. If a boosted channel also matches name/EPG, it wins ties.</span>`;
   const gHtml = groups.length
     ? groups.map((gid) => `<span class="chip">${esc(catName(gid))}
         <button type="button" data-rmg="${esc(gid)}">×</button></span>`).join("")
-    : `<span class="muted">If preferred channels have no video, Sideline tries the next ranked match in these groups (capped in Settings).</span>`;
+    : `<span class="muted">Add every group that might carry this team (e.g. Sports | NBA and League Pass). Sideline ranks matches in all of them.</span>`;
   return `<div class="card" data-id="${f.id}">
     <div class="row"><b>${esc(f.team_name)}</b> <span class="tag ${esc(f.sport)}">${esc(f.sport)}</span>
       <button class="ghost danger" data-del="${f.id}">Remove follow</button></div>
-    <h3>Preferred channels</h3>
+    <h3>Channel groups</h3>
+    <p class="muted">The game is on a channel in these groups. Dead EPG rows are skipped automatically.</p>
+    <div class="chips">${gHtml}</div>
+    <div class="row">
+      <label class="field">Add group
+        <select class="gadd">${opts}</select>
+      </label>
+      <button class="addg">Add</button>
+    </div>
+    <h3>Boost channels (optional)</h3>
     <div class="chips">${prefHtml}</div>
     <div class="row">
-      <label class="field">Group
+      <label class="field">List a group
         <select class="gload">${opts}</select>
       </label>
       <button class="load">List channels</button>
     </div>
     <input class="sfilter" placeholder="Filter channels…" />
     <div class="list streams"></div>
-    <h3>Fallback groups</h3>
-    <div class="chips">${gHtml}</div>
-    <div class="row">
-      <label class="field">Add fallback group
-        <select class="gadd">${opts}</select>
-      </label>
-      <button class="addg">Add</button>
-    </div>
   </div>`;
 }
 
@@ -493,22 +493,6 @@ function wireFollow(f) {
     b.onclick = () => {
       const preferred = [...(f.preferred || [])];
       preferred.splice(Number(b.dataset.rm), 1);
-      saveFollow(f, preferred, f.fallback_groups || []);
-    };
-  });
-  card.querySelectorAll("[data-up]").forEach((b) => {
-    b.onclick = () => {
-      const i = Number(b.dataset.up);
-      const preferred = [...(f.preferred || [])];
-      [preferred[i - 1], preferred[i]] = [preferred[i], preferred[i - 1]];
-      saveFollow(f, preferred, f.fallback_groups || []);
-    };
-  });
-  card.querySelectorAll("[data-down]").forEach((b) => {
-    b.onclick = () => {
-      const i = Number(b.dataset.down);
-      const preferred = [...(f.preferred || [])];
-      [preferred[i], preferred[i + 1]] = [preferred[i + 1], preferred[i]];
       saveFollow(f, preferred, f.fallback_groups || []);
     };
   });
@@ -542,7 +526,8 @@ function wireFollow(f) {
           const preferred = [...(f.preferred || [])];
           if (preferred.some((p) => Number(p.stream_id) === sid)) return;
           preferred.push({ stream_id: sid, name: el.dataset.name });
-          await saveFollow(f, preferred, f.fallback_groups || []);
+          const nextGroups = [...new Set([...(f.fallback_groups || []).map(String), String(gid)])];
+          await saveFollow(f, preferred, nextGroups);
         };
       });
     };

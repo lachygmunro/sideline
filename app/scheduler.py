@@ -90,65 +90,90 @@ def follow_for(event: dict) -> dict | None:
     return follow
 
 
+def _group_label(gid: str, streams: list[dict]) -> str:
+    rows = db.q("SELECT name FROM group_cache WHERE category_id = ?", (str(gid),))
+    if rows and rows[0]["name"]:
+        return rows[0]["name"]
+    return str((streams[0] or {}).get("category_id") or gid) if streams else str(gid)
+
+
 def rank_candidates(settings: Settings, event: dict, follow: dict | None, use_epg: bool = True) -> list[dict]:
-    """Score preferred + fallback names (and optional EPG). Does not open a live stream."""
+    """Score name + EPG across all recording groups. Does not open a live stream."""
     title = event["title"]
     a, b = match.event_sides(title)
     start = int(event.get("start_utc") or 0)
-    out: list[dict] = []
+    sport = event["sport"]
     preferred = db.loads(follow["preferred_json"], []) if follow else []
-    for i, p in enumerate(preferred):
-        out.append(
-            {
-                "kind": "preferred",
-                "rank": i + 1,
-                "stream_id": int(p.get("stream_id") or 0),
-                "name": p.get("name") or str(p.get("stream_id")),
-                "why": "preferred — tried first, no title match required",
-                "score": (2, 0, 0),
-            }
-        )
+    preferred_ids = {int(p.get("stream_id") or 0) for p in preferred if p.get("stream_id")}
     groups = db.loads(follow["fallback_groups_json"], []) if follow else []
+    pending: list[dict] = []
     for gid in groups:
         try:
             streams = xtream.streams_in_category(settings, str(gid))
         except Exception as e:
             db.log("warn", f"group {gid}: {e}")
             continue
-        epg_left = 30 if use_epg else 0
+        gname = _group_label(str(gid), streams)
         for s in streams:
-            name = s.get("name") or ""
-            blob = name
-            sc = match.score_blob(blob, title, event["sport"], a, b)
-            used_epg = False
-            if sc[0] == 0 and epg_left > 0:
-                epg_left -= 1
-                extra = xtream.epg_title_at(settings, int(s["stream_id"]), start)
-                if extra:
-                    blob = f"{name} {extra}"
-                    sc = match.score_blob(blob, title, event["sport"], a, b)
-                    used_epg = True
-            if sc[0] <= 0:
+            sid = int(s.get("stream_id") or 0)
+            if not sid:
                 continue
-            out.append(
+            name = s.get("name") or ""
+            sc = match.score_blob(name, title, sport, a, b)
+            pending.append(
                 {
-                    "kind": "fallback",
-                    "rank": 0,
-                    "stream_id": int(s["stream_id"]),
+                    "stream_id": sid,
                     "name": name,
-                    "why": ("EPG: " if used_epg else "name: ") + blob[:120],
+                    "group": gname,
+                    "epg_channel_id": s.get("epg_channel_id") or "",
                     "score": sc,
+                    "why": f"{gname} · name: {name[:100]}",
+                    "need_epg": sc[0] <= 0,
+                    "preferred": sid in preferred_ids,
                 }
             )
-    fb = [x for x in out if x["kind"] == "fallback"]
-    fb.sort(key=lambda x: x["score"], reverse=True)
-    for i, x in enumerate(fb):
-        x["rank"] = i + 1
-    return [x for x in out if x["kind"] == "preferred"] + fb
+    if use_epg:
+        need = [x for x in pending if x["need_epg"]]
+        need.sort(key=lambda x: (0 if x["epg_channel_id"] else 1, 0 if x["preferred"] else 1))
+        budget = 80
+        for x in need:
+            if budget <= 0:
+                break
+            budget -= 1
+            extra = xtream.epg_title_at(settings, x["stream_id"], start)
+            if not extra:
+                continue
+            blob = f"{x['name']} {extra}"
+            sc = match.score_blob(blob, title, sport, a, b)
+            if sc[0] <= 0:
+                continue
+            x["score"] = sc
+            x["need_epg"] = False
+            x["why"] = f"{x['group']} · EPG: {extra[:100]}"
+    hits = [x for x in pending if x["score"][0] > 0]
+    hits.sort(key=lambda x: (x["score"], 1 if x["preferred"] else 0), reverse=True)
+    out: list[dict] = []
+    seen: set[int] = set()
+    for i, x in enumerate(hits):
+        if x["stream_id"] in seen:
+            continue
+        seen.add(x["stream_id"])
+        out.append(
+            {
+                "kind": "preferred" if x["preferred"] else "group",
+                "rank": len(out) + 1,
+                "stream_id": x["stream_id"],
+                "name": x["name"],
+                "group": x["group"],
+                "why": x["why"],
+                "score": x["score"],
+            }
+        )
+    return out
 
 
 def limit_plan(ranked: list[dict], failover: bool = True, max_tries: int = 4) -> list[dict]:
-    """Preferred then scored fallbacks; unique stream ids; cap so we do not walk the whole bouquet."""
+    """Ranked matches; unique stream ids; cap so we do not walk the whole bouquet."""
     n = 1 if not failover else max(1, min(int(max_tries or 4), 8))
     out: list[dict] = []
     seen: set[int] = set()
@@ -164,11 +189,17 @@ def limit_plan(ranked: list[dict], failover: bool = True, max_tries: int = 4) ->
 
 
 def recording_plan(settings: Settings, event: dict, follow: dict | None) -> list[dict]:
+    groups = db.loads(follow["fallback_groups_json"], []) if follow else []
+    if not groups:
+        db.log("error", f"no channel groups on follow for {event['title']}")
+        return []
     ranked = rank_candidates(settings, event, follow, use_epg=True)
     plan = limit_plan(ranked, bool(settings.channel_failover), int(settings.max_channel_tries or 4))
     if plan:
         names = ", ".join(c["name"] for c in plan)
         db.log("info", f"matched {event['title']} → {names}")
+    else:
+        db.log("error", f"no name/EPG match in channel groups for {event['title']}")
     return plan
 
 
@@ -320,7 +351,7 @@ async def tick(settings: Settings) -> None:
             if not plan:
                 db.execute(
                     "UPDATE jobs SET status=?, error=? WHERE id=?",
-                    ("failed", "no matching channel", j["id"]),
+                    ("failed", "no matching channel in groups", j["id"]),
                 )
                 db.log("error", f"no stream for {j['title']}")
                 continue
