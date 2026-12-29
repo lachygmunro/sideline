@@ -10,6 +10,7 @@ from app import autostop, capture, db, match, tsdb, xtream
 from app.config import Settings
 
 _stop: asyncio.Event | None = None
+_last_pick: dict[int, int] = {}
 
 
 def upsert_events(events: list[dict]) -> None:
@@ -351,13 +352,20 @@ async def tick(settings: Settings) -> None:
             continue
         if j["status"] == "pending" and start <= now <= end:
             follow = follow_for(j)
-            plan = recording_plan(settings, j, follow)
-            if not plan:
+            groups = db.loads(follow["fallback_groups_json"], []) if follow else []
+            if not groups:
                 db.execute(
                     "UPDATE jobs SET status=?, error=? WHERE id=?",
-                    ("failed", "no matching channel in groups", j["id"]),
+                    ("failed", "no channel groups on follow", j["id"]),
                 )
-                db.log("error", f"no stream for {j['title']}")
+                db.log("error", f"no channel groups for {j['title']}")
+                continue
+            if now - _last_pick.get(j["id"], 0) < 60:
+                continue
+            _last_pick[j["id"]] = now
+            plan = recording_plan(settings, j, follow)
+            if not plan:
+                db.log("warn", f"no match yet for {j['title']} — retrying until window ends")
                 continue
             sid, name = plan[0]["stream_id"], plan[0]["name"]
             db.execute(
