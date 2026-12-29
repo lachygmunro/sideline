@@ -275,7 +275,10 @@ def preview_match(eid: str, epg: bool = True, _: str = Depends(require_user)):
         raise HTTPException(404, "event not found")
     event = rows[0]
     follow = scheduler.follow_for(event)
-    hits = scheduler.rank_candidates(settings, event, follow, use_epg=epg)
+    try:
+        hits = scheduler.rank_candidates(settings, event, follow, use_epg=epg)
+    except Exception as e:
+        raise HTTPException(502, f"match preview failed: {e}") from e
     return {
         "event": event["title"],
         "follow": (follow or {}).get("team_name"),

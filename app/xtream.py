@@ -68,9 +68,9 @@ def origin_netloc(s: Settings) -> str:
     return urlparse(_base(s)).netloc
 
 
-def _client() -> httpx.Client:
+def _client(timeout: float = 30.0) -> httpx.Client:
     return httpx.Client(
-        timeout=30.0,
+        timeout=timeout,
         headers={"User-Agent": UA},
         follow_redirects=True,
         verify=False,
@@ -147,7 +147,7 @@ def short_epg(s: Settings, stream_id: int, limit: int = 6, ttl: int = 90 * 60) -
     rows = db.q("SELECT listings_json, fetched_utc FROM epg_cache WHERE stream_id = ?", (stream_id,))
     if rows and now - rows[0]["fetched_utc"] < ttl:
         return db.loads(rows[0]["listings_json"], [])
-    with _client() as c:
+    with _client(timeout=8.0) as c:
         r = c.get(_api(s, f"&action=get_short_epg&stream_id={int(stream_id)}&limit={int(limit)}"))
         r.raise_for_status()
         data = r.json()
@@ -227,6 +227,30 @@ def guide_for_category(s: Settings, category_id: str) -> dict:
         str(category_id),
     )
     return {"category_id": str(category_id), "name": name or str(category_id), "now_utc": now, "channels": rows}
+
+
+def epg_titles_at(s: Settings, stream_ids: list[int], when_utc: int) -> dict[int, str]:
+    """Fetch current/near titles for many streams in parallel. Never opens a live URL."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    out: dict[int, str] = {}
+    ids = list(dict.fromkeys(int(i) for i in stream_ids if i))
+    if not ids:
+        return out
+
+    def one(sid: int) -> tuple[int, str]:
+        return sid, epg_title_at(s, sid, when_utc)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futs = [pool.submit(one, sid) for sid in ids]
+        for fut in as_completed(futs):
+            try:
+                sid, title = fut.result()
+            except Exception:
+                continue
+            if title:
+                out[sid] = title
+    return out
 
 
 def epg_title_at(s: Settings, stream_id: int, when_utc: int) -> str:

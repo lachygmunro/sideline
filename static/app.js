@@ -157,7 +157,8 @@ function drawUpcoming(rows) {
     btn.onclick = async () => {
       const card = btn.closest(".event");
       const out = card.querySelector(".preview-out");
-      out.textContent = "Scoring names…";
+      out.textContent = "Scoring names and EPG…";
+      btn.disabled = true;
       try {
         const r = await api(`/api/upcoming/${encodeURIComponent(card.dataset.eid)}/match`);
         if (!r.candidates.length) {
@@ -169,6 +170,8 @@ function drawUpcoming(rows) {
         ).join("");
       } catch (e) {
         out.textContent = e.message;
+      } finally {
+        btn.disabled = false;
       }
     };
   });

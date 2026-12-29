@@ -135,12 +135,10 @@ def rank_candidates(settings: Settings, event: dict, follow: dict | None, use_ep
     if use_epg:
         need = [x for x in pending if x["need_epg"]]
         need.sort(key=lambda x: (0 if x["epg_channel_id"] else 1, 0 if x["preferred"] else 1))
-        budget = 80
+        need = need[:32]
+        titles = xtream.epg_titles_at(settings, [x["stream_id"] for x in need], start)
         for x in need:
-            if budget <= 0:
-                break
-            budget -= 1
-            extra = xtream.epg_title_at(settings, x["stream_id"], start)
+            extra = titles.get(x["stream_id"]) or ""
             if not extra:
                 continue
             blob = f"{x['name']} {extra}"
