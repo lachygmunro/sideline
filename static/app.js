@@ -162,7 +162,10 @@ function drawUpcoming(rows) {
       try {
         const r = await api(`/api/upcoming/${encodeURIComponent(card.dataset.eid)}/match`);
         if (!r.candidates.length) {
-          out.textContent = "No match in your channel groups yet. Add groups on Follows. UFC PPV names often appear only a few days out — EPG/title has to contain the event.";
+          const when = r.start_utc ? new Date(r.start_utc * 1000).toLocaleString() : "tip-off";
+          out.textContent = !r.groups
+            ? "Add channel groups on Follows first. Matching only looks in those groups."
+            : `No name/EPG match for ${when}. Preview looks at the guide at tip-off, not what's on now — many panels only list the next few hours, so try again closer to the game or check Guide on a likely NBA channel.`;
           return;
         }
         out.innerHTML = r.candidates.map((c) =>

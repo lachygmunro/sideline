@@ -142,11 +142,27 @@ def _b64(s: str | None) -> str:
         return s.strip()
 
 
-def short_epg(s: Settings, stream_id: int, limit: int = 6, ttl: int = 90 * 60) -> list[dict]:
+def _covers(listings: list[dict], horizon_utc: int | None) -> bool:
+    if horizon_utc is None or not listings:
+        return bool(listings) or horizon_utc is None
+    return any(x["start"] <= horizon_utc < x["stop"] for x in listings) or max(x["stop"] for x in listings) >= horizon_utc
+
+
+def short_epg(
+    s: Settings,
+    stream_id: int,
+    limit: int = 6,
+    ttl: int = 90 * 60,
+    horizon_utc: int | None = None,
+) -> list[dict]:
     now = int(time.time())
+    if horizon_utc:
+        limit = max(int(limit), 24)
     rows = db.q("SELECT listings_json, fetched_utc FROM epg_cache WHERE stream_id = ?", (stream_id,))
     if rows and now - rows[0]["fetched_utc"] < ttl:
-        return db.loads(rows[0]["listings_json"], [])
+        cached = db.loads(rows[0]["listings_json"], [])
+        if _covers(cached, horizon_utc):
+            return cached
     with _client(timeout=8.0) as c:
         r = c.get(_api(s, f"&action=get_short_epg&stream_id={int(stream_id)}&limit={int(limit)}"))
         r.raise_for_status()
@@ -224,12 +240,14 @@ def epg_titles_at(s: Settings, stream_ids: list[int], when_utc: int) -> dict[int
 
 
 def epg_title_at(s: Settings, stream_id: int, when_utc: int) -> str:
+    """Title airing at when_utc — not whatever is on now."""
     try:
-        listings = short_epg(s, stream_id)
+        listings = short_epg(s, stream_id, limit=24, horizon_utc=when_utc)
     except Exception:
         return ""
     for x in listings:
         if x["start"] <= when_utc < x["stop"]:
             return x["title"]
-    near = [x for x in listings if abs(x["start"] - when_utc) < 3 * 3600]
-    return near[0]["title"] if near else (listings[0]["title"] if listings else "")
+    near = [x for x in listings if abs(x["start"] - when_utc) < 2 * 3600]
+    near.sort(key=lambda x: abs(x["start"] - when_utc))
+    return near[0]["title"] if near else ""

@@ -275,6 +275,7 @@ def preview_match(eid: str, epg: bool = True, _: str = Depends(require_user)):
         raise HTTPException(404, "event not found")
     event = rows[0]
     follow = scheduler.follow_for(event)
+    groups = db.loads(follow["fallback_groups_json"], []) if follow else []
     try:
         hits = scheduler.rank_candidates(settings, event, follow, use_epg=epg)
     except Exception as e:
@@ -283,6 +284,8 @@ def preview_match(eid: str, epg: bool = True, _: str = Depends(require_user)):
         "event": event["title"],
         "follow": (follow or {}).get("team_name"),
         "epg": epg,
+        "groups": len(groups),
+        "start_utc": event["start_utc"],
         "candidates": hits[:25],
     }
 
