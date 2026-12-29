@@ -223,7 +223,8 @@ function section(title, rows) {
 
 function drawRecs(rows, s = {}, cats = []) {
   const where = `<p class="muted page-lead">Saved to <code>D:\\Media\\Sports</code> (container <code>${esc(s.media_dir || "/media")}</code>).
-    Example: <code>NBA\\Season 2026\\2026-12-21 Boston Celtics vs Detroit Pistons\\event.ts</code></p>`;
+    Example: <code>NBA\\Season 2026\\2026-12-21 Boston Celtics vs Detroit Pistons\\Boston Celtics vs Detroit Pistons.ts</code>
+    (MPEG-TS — play in VLC; the name is the programme, extension is <code>.ts</code> not <code>.tst</code>.)</p>`;
   const nflGroup = cats.find((c) => /sports\s*\|\s*nfl/i.test(c.name))
     || cats.find((c) => /nfl/i.test(c.name) && /sport/i.test(c.name))
     || cats.find((c) => /nfl/i.test(c.name));

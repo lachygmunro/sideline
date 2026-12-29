@@ -201,6 +201,12 @@ def recording_plan(settings: Settings, event: dict, follow: dict | None) -> list
     return plan
 
 
+def safe_filename(s: str, fallback: str = "recording") -> str:
+    t = "".join(c if c.isalnum() or c in " -_" else " " for c in (s or "")).strip()
+    t = " ".join(t.split())
+    return (t[:120] if t else fallback)
+
+
 def _dest(settings: Settings, event: dict) -> Path:
     try:
         tz = ZoneInfo(settings.tz or "UTC")
@@ -210,7 +216,7 @@ def _dest(settings: Settings, event: dict) -> Path:
     day = start.strftime("%Y-%m-%d")
     season = str(start.year)
     sport = {"nba": "NBA", "ufc": "UFC", "nfl": "NFL"}.get(event["sport"], (event["sport"] or "Test").upper())
-    safe = "".join(c if c.isalnum() or c in " -_" else " " for c in event["title"]).strip()
+    safe = safe_filename(event.get("title") or "", "recording")
     folder = settings.media_dir / sport / f"Season {season}" / f"{day} {safe}"
     return folder
 
@@ -320,7 +326,7 @@ def start_now(
         "targets": [(sid, name, url)],
         "dest": str(dest),
         "duration_s": minutes * 60,
-        "path": str(dest / "event.ts"),
+        "path": str(dest / f"{safe_filename(title)}.ts"),
     }
 
 

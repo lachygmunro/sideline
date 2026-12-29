@@ -22,7 +22,7 @@ Volumes: `./data/config` (SQLite) and `D:/Media/Sports` → `/media` (same recor
 2. Pick **preferred channels** from an Xtream group, then **fallback groups** (NBA / NBA Teams / UFC, etc.).
 3. Scheduler polls TheSportsDB every 20 minutes and starts a job at start minus pad.
 4. At start: try preferred streams (need bytes in ~8s). If dead, scan fallback groups for titles that show **both teams** (or UFC event tokens).
-5. Files: `NBA/Season 2026/2026-01-15 Boston Celtics vs Los Angeles Lakers/event.ts`
+5. Files: `NBA/Season 2026/2026-01-15 Boston Celtics vs Los Angeles Lakers/Boston Celtics vs Los Angeles Lakers.ts`
 
 Overlapping games: the second job is **missed** (one slot).
 

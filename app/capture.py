@@ -512,6 +512,7 @@ async def record_url(
     get_end: Callable[[], int],
     stop: asyncio.Event,
     job_id: int | None = None,
+    file_stem: str | None = None,
 ) -> Path:
     dest_dir.mkdir(parents=True, exist_ok=True)
     scratch = dest_dir / "scratch"
@@ -567,7 +568,10 @@ async def record_url(
         except Exception:
             proc.kill()
     segs = sorted(scratch.glob("seg*.ts"))
-    out = dest_dir / "event.ts"
+    stem = (file_stem or dest_dir.name).strip() or "recording"
+    stem = "".join(c if c.isalnum() or c in " -_" else " " for c in stem).strip()
+    stem = " ".join(stem.split())[:120] or "recording"
+    out = dest_dir / f"{stem}.ts"
     if not segs:
         if stop.is_set():
             raise RuntimeError("stopped by user")
@@ -623,7 +627,17 @@ async def run_job(
                         return int(rows[0]["rec_end_utc"])
                     return int(time.time()) + duration_s
 
-                path = await record_url(settings, targets, dest, get_end, stop, job_id=job_id)
+                ev = db.q(
+                    """SELECT e.title, j.channel_name FROM jobs j
+                       JOIN events e ON e.id = j.event_id WHERE j.id = ?""",
+                    (job_id,),
+                )
+                stem = ""
+                if ev:
+                    stem = (ev[0]["title"] or ev[0]["channel_name"] or "").strip()
+                path = await record_url(
+                    settings, targets, dest, get_end, stop, job_id=job_id, file_stem=stem,
+                )
                 db.execute(
                     "UPDATE jobs SET status=?, path=?, ended_utc=? WHERE id=?",
                     ("done", str(path), int(time.time()), job_id),
