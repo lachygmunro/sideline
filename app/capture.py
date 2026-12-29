@@ -1,4 +1,4 @@
-"""Fetch via httpx (CDN-safe) and record 8s TS segments, then concat."""
+"""Fetch via httpx (CDN host rewrite) and record 8s TS segments, then concat."""
 
 from __future__ import annotations
 
@@ -136,7 +136,7 @@ def next_cdn_url(cur: str, location: str, panel_host: str) -> str | None:
 
 def _hop_headers() -> dict[str, str]:
     # DVarr preview client sends only a player UA (VLC). Extra Origin/Referer/identity
-    # encodings made panel /stream answer 503.
+    # encodings made some panel /stream endpoints answer 503.
     return {"User-Agent": UA}
 
 
@@ -391,7 +391,7 @@ async def _cffi_loop(
 
 
 def _connect_to_args(origin_netloc: str) -> list[str]:
-    """TCP to the panel host; keep the Location hostname as Host/SNI (edge host → panel host)."""
+    """TCP to the panel host; keep the Location hostname as Host/SNI (edge → panel)."""
     o = urlparse("http://" + origin_netloc)
     host = o.hostname
     if not host:
