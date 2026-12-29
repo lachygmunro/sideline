@@ -1,4 +1,4 @@
-"""Fetch via httpx (CDN host rewrite) and record 8s TS segments, then concat."""
+"""Capture live Xtream via curl_cffi into 8s TS segments, then concat."""
 
 from __future__ import annotations
 
@@ -10,8 +10,6 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import urljoin, urlparse, urlunparse
-
-import httpx
 
 from app import db, xtream
 from app.config import Settings
@@ -108,17 +106,6 @@ def align_url(url: str, origin_netloc: str) -> str:
     return urlunparse((u.scheme, origin_netloc, u.path, u.params, u.query, u.fragment))
 
 
-def to_http(url: str) -> str:
-    u = urlparse(url)
-    port = u.port
-    if port in (None, 443):
-        port = None
-    netloc = u.hostname or ""
-    if port and port != 80:
-        netloc = f"{netloc}:{port}"
-    return urlunparse(("http", netloc, u.path, u.params, u.query, u.fragment))
-
-
 def next_cdn_url(cur: str, location: str, panel_host: str) -> str | None:
     """Follow Location as written (including https). Stay on the same site as the panel."""
     raw = urljoin(cur, location)
@@ -133,90 +120,7 @@ def next_cdn_url(cur: str, location: str, panel_host: str) -> str | None:
 
 
 def _hop_headers() -> dict[str, str]:
-    # DVarr preview client sends only a player UA (VLC). Extra Origin/Referer/identity
-    # encodings made some panel /stream endpoints answer 503.
     return {"User-Agent": UA}
-
-
-async def _open(
-    client: httpx.AsyncClient,
-    url: str,
-    origin_netloc: str,
-    stop: asyncio.Event | None = None,
-) -> httpx.Response:
-    # DVarr pins CDN 302s to the FIRST request host, not a separately stored panel host.
-    origin_netloc = urlparse(url).netloc or origin_netloc
-    url = align_url(url, origin_netloc)
-    last: Exception | None = None
-    cur = url
-    referer: str | None = None
-    for _ in range(16):
-        if stop and stop.is_set():
-            raise RuntimeError("stopped by user")
-        req = client.build_request("GET", cur, headers=_hop_headers())
-        try:
-            r = await asyncio.wait_for(
-                client.send(req, stream=True, follow_redirects=False),
-                timeout=20,
-            )
-        except httpx.ConnectError as e:
-            last = e
-            db.log("warn", f"open connect {redact(cur)}: {e}")
-            if cur.startswith("https://"):
-                referer, cur = None, to_http(cur)
-                continue
-            break
-        except Exception as e:
-            last = e
-            db.log("warn", f"open {type(e).__name__} {redact(cur)}")
-            break
-        if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("location"):
-            nxt = urljoin(cur, r.headers["location"])
-            aligned = align_url(nxt, origin_netloc)
-            db.log(
-                "info",
-                f"redirect {r.status_code} {redact(cur)} → {redact(aligned)} "
-                f"(location host {urlparse(nxt).hostname})",
-            )
-            # DVarr Disposes the 302 (reads the body) so the login slot is released
-            # before GET /stream. Closing without draining can leave the /live
-            # connection counted as still watching.
-            try:
-                await r.aread()
-            except Exception:
-                pass
-            await r.aclose()
-            referer = cur
-            cur = aligned
-            continue
-        if r.status_code == 503:
-            await r.aclose()
-            last = httpx.HTTPStatusError(f"503 {redact(cur)}", request=req, response=r)
-            db.log(
-                "warn",
-                "open 503 on panel /stream — login already in use (TV/DVarr) "
-                f"or CDN not ready. Retrying {redact(cur)}",
-            )
-            if stop:
-                await _wait(stop, 6)
-            else:
-                await asyncio.sleep(6)
-            # Fresh token: go back to the Xtream live URL rather than reusing a spent /stream query.
-            if "/stream" in urlparse(cur).path and urlparse(url).path.startswith("/live/"):
-                referer, cur = None, url
-            continue
-        if r.status_code >= 400:
-            snippet = b""
-            try:
-                snippet = (await r.aread())[:120]
-            except Exception:
-                pass
-            await r.aclose()
-            last = httpx.HTTPStatusError(f"{r.status_code} {redact(cur)}", request=req, response=r)
-            db.log("warn", f"open {r.status_code} {redact(cur)} {snippet[:80]!r}")
-            break
-        return r
-    raise last or RuntimeError("open failed")
 
 
 def _panel_ip(host: str, port: int = 443) -> str:
@@ -399,112 +303,6 @@ async def _cffi_loop(
     return total
 
 
-def _connect_to_args(origin_netloc: str) -> list[str]:
-    """TCP to the panel host; keep the Location hostname as Host/SNI (edge → panel)."""
-    o = urlparse("http://" + origin_netloc)
-    host = o.hostname
-    if not host:
-        return []
-    https = str(o.port or 443)
-    http = str(80 if not o.port or o.port in (80, 443) else o.port)
-    return [
-        "--connect-to", f":443:{host}:{https}",
-        "--connect-to", f":80:{host}:{http}",
-    ]
-
-
-async def _curl_loop(
-    url: str,
-    candidates: list[str],
-    origin_netloc: str,
-    ffmpeg_in,
-    get_end: Callable[[], int],
-    stop: asyncio.Event,
-) -> None:
-    curl = shutil.which("curl")
-    if not curl:
-        return
-    i = 0
-    while time.time() < get_end() and not stop.is_set():
-        cand = candidates[i % len(candidates)]
-        i += 1
-        cmd = [
-            curl, "-sS", "-L", "--http1.1", "-k", "--max-redirs", "10",
-            "-A", UA, "-H", "Accept: */*",
-            "--connect-timeout", "15", "-N",
-            *(_connect_to_args(origin_netloc)),
-            cand,
-        ]
-        db.log("info", f"curl {redact(cand)} {_connect_to_args(origin_netloc)}")
-        p = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        )
-        assert p.stdout
-
-        async def _kill():
-            await stop.wait()
-            if p.returncode is None:
-                p.kill()
-
-        killer = asyncio.create_task(_kill())
-        got = 0
-        try:
-            while time.time() < get_end() and not stop.is_set():
-                chunk = await asyncio.wait_for(p.stdout.read(64 * 1024), timeout=15)
-                if not chunk:
-                    break
-                head = chunk.lstrip()[:80]
-                if got == 0 and (head.startswith(b"{") or head.startswith(b"<html") or head.startswith(b"#EXT")):
-                    if head.startswith(b"#EXT"):
-                        db.log("warn", "curl got HLS playlist; httpx path handles HLS better")
-                    else:
-                        db.log("warn", f"curl non-video {head!r}")
-                    p.kill()
-                    break
-                got += len(chunk)
-                ffmpeg_in.write(chunk)
-                await ffmpeg_in.drain()
-        except TimeoutError:
-            db.log("warn", "curl read timeout")
-        except Exception as e:
-            db.log("warn", f"curl pipe {type(e).__name__}")
-        finally:
-            killer.cancel()
-            if p.returncode is None:
-                p.kill()
-            try:
-                _, err = await asyncio.wait_for(p.communicate(), timeout=3)
-            except Exception:
-                err = b""
-            if err:
-                db.log("warn", f"curl stderr {err[-240:].decode('utf-8', 'replace').strip()}")
-        if got:
-            db.log("info", f"curl wrote {got} bytes")
-        await _wait(stop, 4)
-
-
-def _looks_hls(buf: bytes) -> bool:
-    t = buf.lstrip().lstrip(b"\xef\xbb\xbf")
-    return t.startswith(b"#EXT")
-
-
-async def _hls_segments(
-    client: httpx.AsyncClient, body: str, playlist_url: str, origin_netloc: str, stop: asyncio.Event,
-):
-    base = playlist_url.rsplit("/", 1)[0] + "/"
-    urls = []
-    for line in body.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        urls.append(align_url(urljoin(base, line), origin_netloc))
-    for u in urls:
-        r = await _open(client, u, origin_netloc, stop)
-        data = await r.aread()
-        await r.aclose()
-        yield data
-
-
 async def record_url(
     settings: Settings,
     targets: list[tuple[int, str, str]],
@@ -552,8 +350,7 @@ async def record_url(
             if wrote:
                 break
             if wrote is None:
-                db.log("warn", "curl_cffi missing; not falling through to OpenSSL httpx")
-                break
+                raise RuntimeError("curl_cffi is not installed")
             db.log("warn", f"channel {name} produced no video")
             await _wait(stop, 2)
     except asyncio.CancelledError:

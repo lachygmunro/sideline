@@ -2,7 +2,7 @@
 
 Lightweight Docker DVR for **NBA** (Celtics) and **UFC** (full card including prelims). One Xtream login, one stream slot.
 
-Python 3.12 + FastAPI + ffmpeg. Calendar from TheSportsDB. Capture fetches with **httpx** (HTTP/1.1, host rewrite for disposable CDN names) and pipes MPEG-TS into ffmpeg **8s segments**, then concatenates.
+Python 3.12 + FastAPI + ffmpeg. Calendar from TheSportsDB. Capture uses **curl_cffi** (Chrome TLS) and pipes MPEG-TS into ffmpeg **8s segments**, then concatenates.
 
 ## Run
 

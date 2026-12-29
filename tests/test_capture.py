@@ -1,6 +1,6 @@
 import unittest
 
-from app.capture import align_url, next_cdn_url, redact, to_http
+from app.capture import align_url, next_cdn_url, redact
 from app.scheduler import limit_plan
 
 
@@ -18,9 +18,6 @@ class AlignTests(unittest.TestCase):
         u = "http://h/live/user/secret/12.ts"
         self.assertIn("***", redact(u))
         self.assertNotIn("secret", redact(u))
-
-    def test_to_http(self):
-        self.assertEqual(to_http("https://h.example/x"), "http://h.example/x")
 
     def test_live_to_stream_keeps_https_location_host(self):
         nxt = next_cdn_url(
