@@ -120,16 +120,14 @@ def to_http(url: str) -> str:
 
 
 def next_cdn_url(cur: str, location: str, panel_host: str) -> str | None:
-    """Follow live→stream on the Location host over HTTP. Do not bounce /stream back to the panel."""
+    """Follow Location as written (including https). Stay on the same site as the panel."""
     raw = urljoin(cur, location)
-    cur_p, raw_p = urlparse(cur), urlparse(raw)
-    if "/live/" in cur_p.path and "/stream" in (raw_p.path or ""):
-        return to_http(raw)
-    if (
-        cur_p.scheme == "http"
-        and raw_p.scheme == "https"
-        and "/stream" in (cur_p.path or "")
-    ):
+    dest = urlparse(raw).hostname or ""
+    if not dest:
+        return raw
+    roots = {registrable(panel_host or ""), registrable(urlparse(cur).hostname or "")}
+    roots.discard("")
+    if roots and registrable(dest) not in roots:
         return None
     return raw
 
@@ -260,7 +258,7 @@ async def _cffi_loop(
     get_end: Callable[[], int],
     stop: asyncio.Event,
 ) -> int | None:
-    """Chrome TLS on /live; /stream on Location host over HTTP. 0 = no video (try next), None = no cffi."""
+    """Chrome TLS; follow CDN 302/301 as written; pin edge DNS to the panel. 0 = no video."""
     try:
         from curl_cffi.requests import AsyncSession
     except ImportError:
@@ -311,7 +309,18 @@ async def _cffi_loop(
                         _pin_dns(s, host, funnel_ip)
                     else:
                         _pin_dns(s, "", "")
-                    resp = await _cffi_get(s, cur, referer=referer)
+                    try:
+                        resp = await _cffi_get(s, cur, referer=referer)
+                    except Exception as e:
+                        aligned = align_url(cur, origin_netloc)
+                        tls = "SSL" in type(e).__name__ or "TLS" in str(e).upper() or "35" in str(e)
+                        if tls and aligned != cur:
+                            db.log("warn", f"cffi TLS on edge host; retry panel {redact(aligned)}")
+                            _pin_dns(s, "", "")
+                            cur = aligned
+                            resp = await _cffi_get(s, cur, referer=referer)
+                        else:
+                            raise
                     code = resp.status_code
                     loc = resp.headers.get("location") or resp.headers.get("Location")
                     if code in (301, 302, 303, 307, 308) and loc:
@@ -331,7 +340,7 @@ async def _cffi_loop(
                         except Exception:
                             pass
                         if nxt is None:
-                            db.log("warn", "cffi stop: http /stream upgraded to https")
+                            db.log("warn", "cffi stop: redirect left the panel domain")
                             break
                         cur = nxt
                         continue

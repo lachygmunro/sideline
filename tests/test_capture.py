@@ -22,21 +22,21 @@ class AlignTests(unittest.TestCase):
     def test_to_http(self):
         self.assertEqual(to_http("https://h.example/x"), "http://h.example/x")
 
-    def test_live_to_stream_uses_http_location_host(self):
+    def test_live_to_stream_keeps_https_location_host(self):
         nxt = next_cdn_url(
             "https://panel.example.com/live/u/p/1.ts",
             "https://edge-12.example.com/stream?t=1",
             "panel.example.com",
         )
-        self.assertEqual(nxt, "http://edge-12.example.com/stream?t=1")
+        self.assertEqual(nxt, "https://edge-12.example.com/stream?t=1")
 
-    def test_refuses_http_stream_bounce_to_panel_https(self):
+    def test_follows_http_to_https_on_same_site(self):
         nxt = next_cdn_url(
             "http://edge-12.example.com/stream?t=1",
-            "https://panel.example.com/stream?t=1",
+            "https://edge-12.example.com/stream?t=1",
             "panel.example.com",
         )
-        self.assertIsNone(nxt)
+        self.assertEqual(nxt, "https://edge-12.example.com/stream?t=1")
 
 
 class PlanTests(unittest.TestCase):
