@@ -185,48 +185,18 @@ def _listing_next(listings: list[dict], when_utc: int) -> dict | None:
     return later[0] if later else None
 
 
-def guide_for_category(s: Settings, category_id: str) -> dict:
-    """Channel names + now/next EPG. player_api only — does not open a live stream."""
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-
-    streams = streams_in_category(s, str(category_id))
+def guide_for_stream(s: Settings, stream_id: int, name: str = "") -> dict:
+    """Now/next and upcoming listings for one channel. Does not open a live stream."""
     now = int(time.time())
-    epg_ids = [int(x["stream_id"]) for x in streams if x.get("epg_channel_id")]
-    if len(epg_ids) < 8:
-        epg_ids = [int(x["stream_id"]) for x in streams]
-    listings_by: dict[int, list] = {}
-
-    def fetch(sid: int) -> tuple[int, list]:
-        try:
-            return sid, short_epg(s, sid, limit=4, ttl=20 * 60)
-        except Exception:
-            return sid, []
-
-    if epg_ids:
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            futs = [pool.submit(fetch, sid) for sid in epg_ids]
-            for fut in as_completed(futs):
-                sid, listings = fut.result()
-                listings_by[sid] = listings
-    rows = []
-    for ch in streams:
-        sid = int(ch["stream_id"])
-        listings = listings_by.get(sid) or []
-        cur = _listing_at(listings, now)
-        nxt = _listing_next(listings, now)
-        rows.append(
-            {
-                "stream_id": sid,
-                "name": ch.get("name") or str(sid),
-                "now": cur,
-                "next": nxt,
-            }
-        )
-    name = next(
-        (c.get("category_name") for c in categories(s) if str(c.get("category_id")) == str(category_id)),
-        str(category_id),
-    )
-    return {"category_id": str(category_id), "name": name or str(category_id), "now_utc": now, "channels": rows}
+    listings = short_epg(s, int(stream_id), limit=8, ttl=20 * 60)
+    return {
+        "stream_id": int(stream_id),
+        "name": name,
+        "now_utc": now,
+        "now": _listing_at(listings, now),
+        "next": _listing_next(listings, now),
+        "listings": listings,
+    }
 
 
 def epg_titles_at(s: Settings, stream_ids: list[int], when_utc: int) -> dict[int, str]:

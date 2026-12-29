@@ -338,7 +338,7 @@ function drawGuide(cats, follows) {
   const allOpts = cats.map((c) => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join("");
   const pref = followGids[0] || (cats[0] && cats[0].id) || "";
   view.innerHTML = `<div class="page-head"><h2>Guide</h2></div>
-    <p class="muted page-lead">What's on in a channel group. This is EPG only — it does not open a live stream. Test record is 1 minute; Stop if it isn't writing.</p>
+    <p class="muted page-lead">Pick a group, then a channel. EPG only — it does not open a live stream. Test record is 1 minute; Stop if it isn't writing.</p>
     <div class="card">
       <div class="row">
         <label class="field">Group
@@ -347,74 +347,88 @@ function drawGuide(cats, follows) {
             <optgroup label="All groups">${allOpts || "<option value=''>Save Xtream in Settings first</option>"}</optgroup>
           </select>
         </label>
-        <label class="field">Filter
-          <input id="gfilter" placeholder="Channel or programme…" />
+        <label class="field">Channel
+          <select id="gchan"><option value="">Choose a group first</option></select>
         </label>
-        <label class="field"><span><input type="checkbox" id="gonnow" /> Only with something on now</span></label>
       </div>
-      <div class="row">
-        <button class="primary" type="button" id="gload">Show EPG</button>
-        <span id="gmsg" class="muted"></span>
-      </div>
-    </div>
-    <div id="gtable"></div>`;
+      <p id="gmsg" class="muted"></p>
+      <div id="gepg"></div>
+    </div>`;
   if (pref) $("#ggroup").value = pref;
-  const paint = (data) => {
-    const q = ($("#gfilter").value || "").toLowerCase();
-    const only = $("#gonnow").checked;
-    const rows = (data.channels || []).filter((ch) => {
-      const nowt = (ch.now && ch.now.title) || "";
-      const nxt = (ch.next && ch.next.title) || "";
-      if (only && !nowt) return false;
-      if (!q) return true;
-      return `${ch.name} ${nowt} ${nxt}`.toLowerCase().includes(q);
-    });
-    if (!rows.length) {
-      $("#gtable").innerHTML = `<p class="empty muted">No channels match.</p>`;
-      return;
-    }
-    $("#gtable").innerHTML = `<table><thead><tr><th>Channel</th><th>Now</th><th>Until</th><th>Next</th><th></th></tr></thead>
-      <tbody>${rows.map((ch) => {
-        const nowt = (ch.now && ch.now.title) || "—";
-        const until = ch.now ? clock(ch.now.stop) : "";
-        const nxt = ch.next ? `${esc(ch.next.title)} <span class="muted">${clock(ch.next.start)}</span>` : "—";
-        return `<tr>
-          <td>${esc(ch.name)}</td>
-          <td>${esc(nowt)}</td>
-          <td class="muted">${esc(until)}</td>
-          <td>${nxt}</td>
-          <td><button type="button" class="ghost gtest" data-sid="${ch.stream_id}" data-name="${esc(ch.name)}" data-title="${esc((ch.now && ch.now.title) || ch.name)}">Test 1 min</button></td>
-        </tr>`;
-      }).join("")}</tbody></table>`;
-    $("#gtable").querySelectorAll(".gtest").forEach((btn) => {
-      btn.onclick = () => testFromGuide(btn, data.name);
+
+  const groupName = () => $("#ggroup").selectedOptions[0]?.textContent || "";
+
+  const showEpg = (data, chName) => {
+    const nowt = (data.now && data.now.title) || "Nothing listed now";
+    const until = data.now ? ` until ${clock(data.now.stop)}` : "";
+    const nxt = data.next
+      ? `${esc(data.next.title)} <span class="muted">${clock(data.next.start)}</span>`
+      : "—";
+    const rest = (data.listings || [])
+      .filter((x) => !data.now || x.start !== data.now.start)
+      .map((x) => `<div>${esc(clock(x.start))}–${esc(clock(x.stop))} · ${esc(x.title)}</div>`)
+      .join("");
+    $("#gepg").innerHTML = `
+      <h3>Now on ${esc(chName)}</h3>
+      <p><b>${esc(nowt)}</b><span class="muted">${esc(until)}</span></p>
+      <p class="muted">Next: ${nxt}</p>
+      ${rest ? `<h3>Also listed</h3>${rest}` : ""}
+      <div class="row" style="margin-top:12px">
+        <button class="primary" type="button" id="gtest">Test 1 min</button>
+      </div>`;
+    $("#gtest").onclick = () => testFromGuide({
+      stream_id: data.stream_id,
+      name: chName,
+      title: (data.now && data.now.title) || chName,
+      groupName: groupName(),
     });
   };
-  let cached = null;
-  const load = async () => {
+
+  const loadChannels = async () => {
     const gid = $("#ggroup").value;
-    if (!gid) return;
-    $("#gmsg").textContent = "Loading EPG…";
-    $("#gtable").innerHTML = "";
+    const box = $("#gchan");
+    $("#gepg").innerHTML = "";
+    if (!gid) {
+      box.innerHTML = `<option value="">Choose a group first</option>`;
+      return;
+    }
+    box.innerHTML = `<option value="">Loading…</option>`;
+    $("#gmsg").textContent = "Loading channels…";
     try {
-      cached = await api(`/api/guide?category_id=${encodeURIComponent(gid)}`);
-      $("#gmsg").textContent = `${cached.channels.length} channels · ${cached.channels.filter((c) => c.now && c.now.title).length} on now`;
-      paint(cached);
+      const streams = await api(`/api/xtream/categories/${encodeURIComponent(gid)}/streams`);
+      box.innerHTML = `<option value="">Select a channel</option>` + streams.map((s) =>
+        `<option value="${s.stream_id}">${esc(s.name)}</option>`
+      ).join("");
+      $("#gmsg").textContent = `${streams.length} channels`;
+    } catch (e) {
+      box.innerHTML = `<option value="">Failed to load</option>`;
+      $("#gmsg").innerHTML = `<span class="err">${esc(e.message)}</span>`;
+    }
+  };
+
+  const loadEpg = async () => {
+    const sid = $("#gchan").value;
+    const chName = $("#gchan").selectedOptions[0]?.textContent || "";
+    $("#gepg").innerHTML = "";
+    if (!sid) return;
+    $("#gmsg").textContent = "Loading EPG…";
+    try {
+      const data = await api(`/api/guide?stream_id=${encodeURIComponent(sid)}`);
+      $("#gmsg").textContent = "";
+      showEpg(data, chName);
     } catch (e) {
       $("#gmsg").innerHTML = `<span class="err">${esc(e.message)}</span>`;
     }
   };
-  $("#gload").onclick = load;
-  $("#ggroup").onchange = () => { cached = null; };
-  $("#gfilter").oninput = () => cached && paint(cached);
-  $("#gonnow").onchange = () => cached && paint(cached);
+
+  $("#ggroup").onchange = loadChannels;
+  $("#gchan").onchange = loadEpg;
+  if ($("#ggroup").value) loadChannels();
 }
 
-async function testFromGuide(btn, groupName) {
-  const sid = Number(btn.dataset.sid);
-  const name = btn.dataset.name;
-  const title = btn.dataset.title || name;
-  btn.disabled = true;
+async function testFromGuide({ stream_id, name, title, groupName }) {
+  const btn = $("#gtest");
+  if (btn) btn.disabled = true;
   $("#gmsg").textContent = `Starting 1 min on ${name}…`;
   try {
     const r = await api("/api/record-now", {
@@ -424,7 +438,7 @@ async function testFromGuide(btn, groupName) {
         title,
         duration_min: 1,
         sport: sportFromGroup(groupName),
-        stream_id: sid,
+        stream_id,
         channel_name: name,
         group_name: groupName,
       }),
@@ -432,7 +446,7 @@ async function testFromGuide(btn, groupName) {
     $("#gmsg").innerHTML = `<span class="ok">Recording ${esc(r.channel_name)} for ${r.minutes} min. Watch Logs / Recordings — Stop if it isn't writing.</span>`;
   } catch (e) {
     $("#gmsg").innerHTML = `<span class="err">${esc(e.message)}</span>`;
-    btn.disabled = false;
+    if (btn) btn.disabled = false;
   }
 }
 

@@ -173,9 +173,9 @@ def xtream_streams(cid: str, refresh: bool = False, _: str = Depends(require_use
 
 
 @app.get("/api/guide")
-def guide(category_id: str, _: str = Depends(require_user)):
+def guide(stream_id: int, _: str = Depends(require_user)):
     try:
-        return xtream.guide_for_category(settings, category_id)
+        return xtream.guide_for_stream(settings, stream_id)
     except Exception as e:
         raise HTTPException(502, str(e)) from e
 
