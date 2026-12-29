@@ -172,6 +172,14 @@ def xtream_streams(cid: str, refresh: bool = False, _: str = Depends(require_use
         raise HTTPException(502, str(e)) from e
 
 
+@app.get("/api/guide")
+def guide(category_id: str, _: str = Depends(require_user)):
+    try:
+        return xtream.guide_for_category(settings, category_id)
+    except Exception as e:
+        raise HTTPException(502, str(e)) from e
+
+
 class FollowIn(BaseModel):
     sport: str
     team_name: str
