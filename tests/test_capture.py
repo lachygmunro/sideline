@@ -1,7 +1,7 @@
 import unittest
 
 from app.capture import ffmpeg_cmd, redact, redact_text
-from app.scheduler import limit_plan, sport_from_hints
+from app.scheduler import limit_plan, nba_event_matches_follow, sport_from_hints
 
 
 class FfmpegCmdTests(unittest.TestCase):
@@ -49,6 +49,11 @@ class PlanTests(unittest.TestCase):
             sport_from_hints("nfl", "Sports | NBA", "NBA 04: Nuggets vs. Timberwolves"),
             "nba",
         )
+
+    def test_bucks_event_does_not_match_celtics_follow(self):
+        ev = {"title": "Atlanta Hawks vs Milwaukee Bucks", "home": "Hawks", "away": "Bucks"}
+        self.assertFalse(nba_event_matches_follow(ev, {"team_name": "Boston Celtics"}))
+        self.assertTrue(nba_event_matches_follow(ev, {"team_name": "Bucks"}))
 
 
 if __name__ == "__main__":

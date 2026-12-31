@@ -241,7 +241,8 @@ def put_follow(fid: int, body: FollowIn, _: str = Depends(require_user)):
 @app.delete("/api/follows/{fid}")
 def del_follow(fid: int, _: str = Depends(require_user)):
     db.execute("DELETE FROM follows WHERE id=?", (fid,))
-    return {"ok": True}
+    n = scheduler.prune_unfollowed_events()
+    return {"ok": True, "removed_events": n}
 
 
 @app.post("/api/calendar/refresh")
@@ -257,7 +258,7 @@ def upcoming(_: str = Depends(require_user)):
     import time
 
     now = int(time.time())
-    return db.q(
+    rows = db.q(
         """SELECT e.id, e.sport, e.title, e.start_utc, e.end_utc, e.home, e.away,
                   j.id AS job_id, j.status, j.channel_name, j.error, j.path
            FROM events e LEFT JOIN jobs j ON j.event_id = e.id
@@ -266,6 +267,14 @@ def upcoming(_: str = Depends(require_user)):
            ORDER BY e.start_utc""",
         (now,),
     )
+    out = []
+    for r in rows:
+        if str(r["id"]).startswith("test-"):
+            out.append(r)
+            continue
+        if scheduler.follow_for(r):
+            out.append(r)
+    return out
 
 
 @app.get("/api/upcoming/{eid}/match")

@@ -73,6 +73,7 @@ async def refresh_calendar(settings: Settings) -> None:
                 db.log("info", f"UFC calendar: {len(ev)} event(s)")
         except Exception as e:
             db.log("error", f"calendar {f['sport']}: {e}")
+    prune_unfollowed_events()
 
 
 def _follows_for(sport: str) -> list[dict]:
@@ -80,15 +81,56 @@ def _follows_for(sport: str) -> list[dict]:
     return rows
 
 
+def nba_event_matches_follow(event: dict, follow: dict) -> bool:
+    blob = " ".join(
+        str(event.get(k) or "") for k in ("title", "home", "away")
+    ).lower()
+    name = (follow.get("team_name") or "").lower().replace("-", " ")
+    last = name.split()[-1] if name else ""
+    if last and len(last) > 2 and last in blob:
+        return True
+    tid = follow.get("team_id")
+    if tid and str(tid) in (str(event.get("home_id") or ""), str(event.get("away_id") or "")):
+        return True
+    return False
+
+
 def follow_for(event: dict) -> dict | None:
     follows = _follows_for(event["sport"])
-    follow = follows[0] if follows else None
     if event["sport"] == "nba":
         for f in follows:
-            name = (f.get("team_name") or "").lower()
-            if name and name.split()[-1] in event["title"].lower():
+            if nba_event_matches_follow(event, f):
                 return f
-    return follow
+        return None
+    return follows[0] if follows else None
+
+
+def prune_unfollowed_events() -> int:
+    """Drop pending calendar rows whose team is no longer followed. Keep live/done jobs."""
+    nba = _follows_for("nba")
+    ufc = _follows_for("ufc")
+    n = 0
+    for e in db.q("SELECT * FROM events"):
+        if str(e["id"]).startswith("test-"):
+            continue
+        keep = False
+        if e["sport"] == "ufc":
+            keep = bool(ufc)
+        elif e["sport"] == "nba":
+            keep = any(nba_event_matches_follow(e, f) for f in nba)
+        else:
+            keep = True
+        if keep:
+            continue
+        st = db.q("SELECT status FROM jobs WHERE event_id = ?", (e["id"],))
+        if st and st[0]["status"] in ("recording", "queued", "done"):
+            continue
+        db.execute("DELETE FROM jobs WHERE event_id = ?", (e["id"],))
+        db.execute("DELETE FROM events WHERE id = ?", (e["id"],))
+        n += 1
+    if n:
+        db.log("info", f"removed {n} unfollowed event(s) from the calendar")
+    return n
 
 
 def _group_label(gid: str, streams: list[dict]) -> str:
