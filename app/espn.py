@@ -58,6 +58,39 @@ def _get(path: str) -> dict:
         return data if isinstance(data, dict) else {}
 
 
+def event_status(event_id: str, sport: str = "nba") -> str | None:
+    """Live ESPN state for an espn-… calendar id: Final, In Progress, Scheduled, …"""
+    eid = str(event_id or "")
+    if eid.startswith("espn-ufc-"):
+        eid = eid[9:]
+        url = f"https://site.api.espn.com/apis/site/v2/sports/mma/ufc/summary?event={eid}"
+    elif eid.startswith("espn-"):
+        eid = eid[5:]
+        if sport == "ufc":
+            url = f"https://site.api.espn.com/apis/site/v2/sports/mma/ufc/summary?event={eid}"
+        else:
+            url = f"{BASE}/summary?event={eid}"
+    else:
+        return None
+    if not eid:
+        return None
+    try:
+        data = _http_json(url)
+    except Exception:
+        return None
+    header = data.get("header") if isinstance(data.get("header"), dict) else data
+    comps = header.get("competitions") if isinstance(header, dict) else None
+    if not comps:
+        comps = data.get("competitions")
+    if not isinstance(comps, list) or not comps:
+        return None
+    st = (comps[0].get("status") or {}).get("type") or {}
+    desc = (st.get("description") or st.get("name") or st.get("state") or "").strip()
+    if st.get("completed") or (st.get("state") or "").lower() == "post":
+        return desc or "Final"
+    return desc or None
+
+
 def slug_for(team_name: str) -> str | None:
     n = (team_name or "").lower()
     for frag, slug in _SLUGS.items():

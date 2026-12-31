@@ -1,5 +1,6 @@
 import unittest
 
+from app.autostop import classify
 from app.match import event_sides, shows_both_teams, ufc_match, score_blob, ufc_fingerprint
 
 
@@ -30,6 +31,11 @@ class MatchTests(unittest.TestCase):
         good = score_blob("Celtics vs Heat", "Boston Celtics vs Miami Heat", "nba", a, b)
         bad = score_blob("NBA League Pass", "Boston Celtics vs Miami Heat", "nba", a, b)
         self.assertGreater(good[0], bad[0])
+
+    def test_espn_final_is_terminal(self):
+        self.assertEqual(classify("Final", False), "terminal")
+        self.assertEqual(classify("In Progress", False), "in_play")
+        self.assertEqual(classify(None, False), "unknown")
 
 
 if __name__ == "__main__":
