@@ -97,6 +97,9 @@ def tick(settings: Settings) -> None:
         if cls == "not_started" and now >= int(j["start_utc"]) + STALE_NS_S:
             db.log("warn", f"auto-stop holding {j['title']} — feed still says not started")
             continue
+        if cls != "in_play":
+            db.log("info", f"auto-stop leaving {j['title']} on the scheduled end ({cls})")
+            continue
         cap = scheduled + max(0, int(settings.auto_stop_cap_min)) * 60
         new_end = min(max(rec_end, now) + EXTEND_STEP_S, cap)
         if new_end > rec_end:
