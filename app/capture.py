@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import shutil
 import subprocess
 import time
@@ -19,6 +20,7 @@ _stops: dict[int, asyncio.Event] = {}
 _tasks: dict[int, asyncio.Task] = {}
 
 STALL_S = 25
+LADDER_RETRY_S = 60
 
 
 async def _wait(stop: asyncio.Event, seconds: float) -> None:
@@ -82,6 +84,11 @@ def redact(url: str) -> str:
         parts[2] = parts[3] = "***"
     q = "…" if u.query else ""
     return urlunparse((u.scheme, u.netloc, "/".join(parts), "", q, ""))
+
+
+def redact_text(s: str) -> str:
+    """Strip Xtream user/pass out of ffmpeg stderr and other blobs."""
+    return re.sub(r"(/live/)[^/\s]+/[^/\s]+/", r"\1***/***/", s or "")
 
 
 def ffmpeg_cmd(ffmpeg: str, url: str, pattern: str) -> list[str]:
@@ -154,7 +161,7 @@ async def _ffmpeg_pass(
                 break
             rc = proc.returncode
             if rc is not None:
-                snippet = bytes(err_tail[-400:]).decode("utf-8", "replace").strip()
+                snippet = redact_text(bytes(err_tail[-400:]).decode("utf-8", "replace").strip())
                 db.log("info" if rc == 0 else "warn", f"ffmpeg exit {rc} {snippet[:240]}")
                 break
             n = len(set(scratch.glob("seg-*.ts")) - before)
@@ -204,32 +211,45 @@ async def record_url(
         raise RuntimeError("no channels to try")
     launch = 0
     captured = False
+    round_n = 0
     try:
         n = len(targets)
-        for i, (sid, name, url) in enumerate(targets):
-            if stop.is_set() or time.time() >= get_end():
-                break
-            if job_id:
-                db.execute(
-                    "UPDATE jobs SET stream_id=?, channel_name=? WHERE id=?",
-                    (sid, name, job_id),
-                )
-            db.log("info", f"channel {i + 1}/{n} {name} ({sid})")
-            empty = 0
-            while time.time() < get_end() and not stop.is_set():
-                launch += 1
-                wrote = await _ffmpeg_pass(url, scratch, launch, get_end, stop, ffmpeg)
-                if wrote:
-                    captured = True
-                    empty = 0
-                    continue
-                empty += 1
-                if empty >= 2:
-                    db.log("warn", f"channel {name} produced no video")
+        while time.time() < get_end() and not stop.is_set():
+            round_n += 1
+            if round_n > 1:
+                db.log("info", f"retrying {n} channel(s) — round {round_n}")
+            for i, (sid, name, url) in enumerate(targets):
+                if stop.is_set() or time.time() >= get_end():
                     break
-                await _wait(stop, 2)
-            if stop.is_set() or time.time() >= get_end():
+                if job_id:
+                    db.execute(
+                        "UPDATE jobs SET stream_id=?, channel_name=? WHERE id=?",
+                        (sid, name, job_id),
+                    )
+                db.log("info", f"channel {i + 1}/{n} {name} ({sid})")
+                empty = 0
+                while time.time() < get_end() and not stop.is_set():
+                    launch += 1
+                    wrote = await _ffmpeg_pass(url, scratch, launch, get_end, stop, ffmpeg)
+                    if wrote:
+                        captured = True
+                        empty = 0
+                        continue
+                    empty += 1
+                    if empty >= 2:
+                        db.log("warn", f"channel {name} produced no video")
+                        break
+                    await _wait(stop, 2)
+                if stop.is_set() or time.time() >= get_end():
+                    break
+            if captured or stop.is_set() or time.time() >= get_end():
                 break
+            left = max(0, get_end() - int(time.time()))
+            wait = min(LADDER_RETRY_S, left)
+            if wait <= 0:
+                break
+            db.log("warn", f"no video this round — trying again in {wait}s (window still open)")
+            await _wait(stop, wait)
     except asyncio.CancelledError:
         stop.set()
     segs = sorted(scratch.glob("seg-*.ts"))
@@ -317,7 +337,10 @@ async def run_job(
                     "UPDATE jobs SET status=?, error=?, ended_utc=? WHERE id=?",
                     ("stopped" if stopped else "failed", str(e)[:400], int(time.time()), job_id),
                 )
-                db.log("info" if stopped else "error", f"job {job_id} {'stopped' if stopped else 'failed'}: {e}")
+                db.log(
+                    "info" if stopped else "error",
+                    f"job {job_id} {'stopped' if stopped else 'failed'}: {redact_text(str(e))}",
+                )
     finally:
         _stops.pop(job_id, None)
         _tasks.pop(job_id, None)

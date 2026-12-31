@@ -1,6 +1,6 @@
 import unittest
 
-from app.capture import ffmpeg_cmd, redact
+from app.capture import ffmpeg_cmd, redact, redact_text
 from app.scheduler import limit_plan
 
 
@@ -20,6 +20,12 @@ class FfmpegCmdTests(unittest.TestCase):
         u = "http://h/live/user/secret/12.ts"
         self.assertIn("***", redact(u))
         self.assertNotIn("secret", redact(u))
+
+    def test_redact_text_strips_live_path(self):
+        blob = "Error opening input file https://ex.com/live/user/secret/12.ts. Error"
+        out = redact_text(blob)
+        self.assertNotIn("secret", out)
+        self.assertIn("/live/***/***/12.ts", out)
 
 
 class PlanTests(unittest.TestCase):
