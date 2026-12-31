@@ -1,7 +1,7 @@
 import unittest
 
 from app.capture import ffmpeg_cmd, redact, redact_text
-from app.scheduler import limit_plan
+from app.scheduler import limit_plan, sport_from_hints
 
 
 class FfmpegCmdTests(unittest.TestCase):
@@ -43,6 +43,12 @@ class PlanTests(unittest.TestCase):
         ranked = [{"stream_id": 1, "name": "A"}, {"stream_id": 2, "name": "B"}]
         plan = limit_plan(ranked, failover=False, max_tries=8)
         self.assertEqual([c["stream_id"] for c in plan], [1])
+
+    def test_sport_from_nba_channel_not_nfl_default(self):
+        self.assertEqual(
+            sport_from_hints("nfl", "Sports | NBA", "NBA 04: Nuggets vs. Timberwolves"),
+            "nba",
+        )
 
 
 if __name__ == "__main__":

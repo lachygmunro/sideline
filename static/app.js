@@ -304,10 +304,10 @@ function drawRecs(rows, s = {}, cats = []) {
         body: JSON.stringify({
           title: $("#ttitle").value,
           duration_min: Number($("#tmins").value) || 5,
-          sport: "nfl",
+          sport: sportFromGroup($("#tgroup").selectedOptions[0]?.textContent || ""),
           stream_id: sid || null,
           category_id: $("#tgroup").value || null,
-          group_name: $("#tgroup").selectedOptions[0]?.textContent || "Sports | NFL",
+          group_name: $("#tgroup").selectedOptions[0]?.textContent || "",
           channel_name: name,
         }),
       });

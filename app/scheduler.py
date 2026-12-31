@@ -208,6 +208,18 @@ def safe_filename(s: str, fallback: str = "recording") -> str:
     return (t[:120] if t else fallback)
 
 
+def sport_from_hints(sport: str, group_name: str | None = None, channel_name: str | None = None) -> str:
+    blob = f"{sport or ''} {group_name or ''} {channel_name or ''}".lower()
+    if "ufc" in blob or "mma" in blob:
+        return "ufc"
+    if "nba" in blob or "basket" in blob:
+        return "nba"
+    if "nfl" in blob:
+        return "nfl"
+    s = (sport or "test").strip().lower()
+    return s or "test"
+
+
 def _dest(settings: Settings, event: dict) -> Path:
     try:
         tz = ZoneInfo(settings.tz or "UTC")
@@ -300,6 +312,7 @@ def start_now(
         raise RuntimeError("slot busy — a recording is already running")
     minutes = max(1, min(int(duration_min or 5), 20))
     sid, name = resolve_channel(settings, stream_id, category_id, group_name, channel_name)
+    sport = sport_from_hints(sport, group_name, name or channel_name)
     now = int(time.time())
     eid = f"test-{now}"
     end = now + minutes * 60
